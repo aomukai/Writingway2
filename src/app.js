@@ -34,17 +34,6 @@ document.addEventListener('alpine:init', () => {
                 return total;
             },
 
-            // Alpine lifecycle - setup watchers and initialize
-            init() {
-                // Setup reactive watchers (Phase 2 refactoring)
-                if (window.setupWatchers && typeof window.setupWatchers === 'function') {
-                    window.setupWatchers(this);
-                }
-
-                // Continue with normal initialization
-                this.initializeApp();
-            },
-
             // Helper to update loading screen
             updateLoadingScreen(progress, status, tip) {
                 try {
@@ -81,6 +70,13 @@ document.addEventListener('alpine:init', () => {
 
             // Initialize
             async init() {
+                window.setupWatchers(this);
+                window.addEventListener('beforeunload', event => {
+                    if (this.currentScene && (this.isSaving || this.saveTimeout || ['Unsaved', 'Save failed', 'Save conflict'].includes(this.saveStatus))) {
+                        event.preventDefault();
+                        event.returnValue = '';
+                    }
+                });
                 this.updateLoadingScreen(10, 'Initializing...', 'Checking startup method...');
 
                 // Detect if opened via file:// protocol and warn user
@@ -481,13 +477,16 @@ document.addEventListener('alpine:init', () => {
 
             async shutdownForRestart() {
                 try {
-                    await fetch('/api/shutdown', {
-                        method: 'POST'
+                    if (!await window.Save.flush(this)) return;
+                    const response = await fetch('/api/shutdown', {
+                        method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}'
                     });
+                    if (!response.ok) throw new Error('Shutdown failed');
                 } catch (e) {
-                    console.warn('Shutdown request failed:', e);
-                } finally {
-                    document.body.innerHTML = `
+                    this.llamaInstallError = e.message;
+                    return;
+                }
+                document.body.innerHTML = `
                         <div style="display:flex;align-items:center;justify-content:center;min-height:100vh;background:#181818;color:#f0f0f0;font-family:system-ui,-apple-system,sans-serif;padding:24px;">
                             <div style="max-width:620px;background:#232323;border:1px solid rgba(102,187,106,0.35);border-radius:14px;padding:32px;">
                                 <h1 style="margin:0 0 12px 0;font-size:28px;color:#66bb6a;">llama.cpp installed</h1>
@@ -500,7 +499,6 @@ document.addEventListener('alpine:init', () => {
                             </div>
                         </div>
                     `;
-                }
             },
 
             async fetchProviderModels() {
@@ -696,6 +694,7 @@ document.addEventListener('alpine:init', () => {
                 try {
                     const scene = (this.scenes || []).find(s => s.id === sceneId) || (this.currentScene && this.currentScene.id === sceneId ? this.currentScene : null);
                     this.summaryTargetSceneId = sceneId;
+                    this.summaryDraftSource = null;
                     this.summaryTargetChapterId = null;
                     this.summaryText = (scene && (scene.summary || '')) || '';
                     // Load tags (array to comma-separated string)
@@ -732,9 +731,10 @@ document.addEventListener('alpine:init', () => {
                         ? summaryPrompts.find(p => p.id === this.selectedSummaryPromptId)
                         : summaryPrompts[0]; // Use first summary prompt as default
 
-                    // Take the scene text if loaded, fall back to scenes list
-                    const scene = (this.scenes || []).find(s => s.id === id) || (this.currentScene && this.currentScene.id === id ? this.currentScene : null);
-                    const text = (scene && scene.content) || (this.currentScene && this.currentScene.content) || '';
+                    const text = this.currentScene?.id === id ? this.currentScene.content :
+                        (await db.content.get(id))?.text || '';
+                    if (this.summaryTargetSceneId !== id) return;
+                    this.summaryDraftSource = text;
                     if (!text) {
                         this.summaryText = '';
                         return;
@@ -752,18 +752,10 @@ document.addEventListener('alpine:init', () => {
                                 { role: 'user', content: `Please summarize the following scene text:\n\n${text}` }
                             ];
 
-                            // Debug logging to verify which prompt is being used
-                            console.log('🎯 Summarizing with prompt:', usePrompt.title);
-                            console.log('📝 Prompt content:', promptText.slice(0, 100) + '...');
-                            console.log('📄 Scene length:', text.length, 'characters');
-
                             let result = '';
                             await window.Generation.streamGeneration(messages, (token) => {
-                                if (result === '' && this.summaryText === 'Generating summary...') {
-                                    this.summaryText = '';
-                                }
                                 result += token;
-                                this.summaryText = result;
+                                if (this.summaryTargetSceneId === id) this.summaryText = result;
                             }, this);
                             return;
                         } catch (aiError) {
@@ -782,7 +774,7 @@ document.addEventListener('alpine:init', () => {
                         if (text.length > 200) summary += '…';
                     }
 
-                    this.summaryText = summary;
+                    if (this.summaryTargetSceneId === id) this.summaryText = summary;
                 } catch (e) {
                     console.error('summarizeScene error', e);
                 }
@@ -800,68 +792,36 @@ document.addEventListener('alpine:init', () => {
                         .map(tag => tag.trim())
                         .filter(tag => tag.length > 0);
 
-                    // update DB (create/overwrite summary field and summaryUpdated)
-                    // Safe-merge update: read current record, merge summary fields, then put back.
-                    try {
-                        const cur = await db.scenes.get(id) || {};
-                        const merged = Object.assign({}, cur, {
-                            summary: this.summaryText,
-                            summaryUpdated: new Date().toISOString(),
-                            summarySource: 'manual',
-                            summaryStale: false,
-                            tags: tagsArray,
-                            modified: new Date(),
-                            id
-                        });
-                        await db.scenes.put(merged);
-                    } catch (e) {
-                        console.warn('[App] saveSceneSummary write/readback failed', e);
-                    }
+                    if (window.TabSync && !window.TabSync.isPrimaryTab()) return;
+                    if (!await window.Save.flush(this) || this.summaryTargetSceneId !== id) return;
+                    const source = this.summaryDraftSource;
+                    const patch = {
+                        summary: this.summaryText,
+                        summaryUpdated: new Date().toISOString(),
+                        summarySource: 'manual',
+                        summaryStale: false,
+                        tags: tagsArray,
+                        modified: new Date()
+                    };
+                    await db.transaction('rw', db.scenes, db.content, async () => {
+                        if (source != null) patch.summaryStale = ((await db.content.get(id))?.text || '') !== source;
+                        if (!await db.scenes.update(id, patch)) throw new Error('Scene no longer exists');
+                    });
 
-                    // (watcher removed)
-
-                    // Update in-memory scenes list
-                    const s = (this.scenes || []).find(x => x.id === id);
-                    if (s) {
-                        s.summary = this.summaryText;
-                        s.summaryUpdated = new Date().toISOString();
-                        s.summarySource = 'manual';
-                        s.summaryStale = false;
-                        s.tags = tagsArray;
-                    }
-                    // Also update chapter-scoped scenes so the sidebar reflects changes immediately
-                    try {
-                        const sceneObj = (this.scenes || []).find(x => x.id === id) || this.currentScene;
-                        if (sceneObj && sceneObj.chapterId) {
-                            const ch = (this.chapters || []).find(c => c.id === sceneObj.chapterId);
-                            if (ch && Array.isArray(ch.scenes)) {
-                                const cs = ch.scenes.find(x => x.id === id);
-                                if (cs) {
-                                    cs.summary = this.summaryText;
-                                    cs.summaryUpdated = new Date().toISOString();
-                                    cs.summarySource = 'manual';
-                                    cs.summaryStale = false;
-                                    cs.tags = tagsArray;
-                                }
-                            }
-                        }
-                    } catch (e) { /* ignore */ }
-                    if (this.currentScene && this.currentScene.id === id) {
-                        this.currentScene.summary = this.summaryText;
-                        this.currentScene.summaryUpdated = new Date().toISOString();
-                        this.currentScene.summarySource = 'manual';
-                        this.currentScene.summaryStale = false;
-                        this.currentScene.tags = tagsArray;
+                    const scene = this.scenes.find(item => item.id === id);
+                    const chapterScene = this.chapters.find(chapter => chapter.id === scene?.chapterId)
+                        ?.scenes?.find(item => item.id === id);
+                    for (const target of [scene, chapterScene, this.currentScene]) {
+                        if (target?.id === id) Object.assign(target, patch);
                     }
 
                     this.showSummaryPanel = false;
                     this.summaryTargetSceneId = null;
                     this.summaryText = '';
                     this.sceneTags = '';
-                    this.saveStatus = 'Summary saved';
-                    setTimeout(() => { this.saveStatus = 'Saved'; }, 1200);
                 } catch (e) {
                     console.error('saveSceneSummary error', e);
+                    alert('The scene summary could not be saved.');
                 }
             },
 
@@ -1129,23 +1089,18 @@ document.addEventListener('alpine:init', () => {
             },
 
             async selectProject(projectId) {
-                await window.ProjectManager.selectProject(this, projectId);
+                return window.ProjectManager.selectProject(this, projectId);
             },
 
             // Open project from carousel (used in landing page)
             async openProject(projectId) {
-                this.showProjectsView = false;
-                await this.selectProject(projectId);
-                localStorage.setItem('writingway:lastProject', projectId);
+                if (await this.selectProject(projectId)) this.showProjectsView = false;
             },
 
             // Navigate back to projects carousel
-            backToProjects() {
-                this.showProjectsView = true;
-                this.currentProject = null;
-                this.chapters = [];
-                this.scenes = [];
-                this.currentScene = null;
+            async backToProjects() {
+                if (!await window.Save.flush(this)) return;
+                await window.ProjectManager.closeProject(this);
             },
 
             // Delete a project
@@ -1253,7 +1208,7 @@ document.addEventListener('alpine:init', () => {
 
             async saveProjectToDisk() {
                 if (window.FileSystemSave && typeof window.FileSystemSave.saveCurrentProject === 'function') {
-                    const result = await window.FileSystemSave.saveCurrentProject(this, { allowReadOnly: true });
+                    const result = await window.FileSystemSave.saveCurrentProject(this);
                     if (!result || result.ok === false) {
                         alert('Manual save failed: ' + ((result && result.error) || 'Unknown error'));
                     }
@@ -1800,7 +1755,34 @@ document.addEventListener('alpine:init', () => {
                     html = `<p>${html}</p>`;
                 }
 
-                return html;
+                const template = document.createElement('template');
+                template.innerHTML = html;
+                const allowed = new Set(['H1', 'H2', 'H3', 'HR', 'BLOCKQUOTE', 'LI', 'UL', 'OL',
+                    'STRONG', 'EM', 'DEL', 'A', 'P', 'BR', 'PRE', 'CODE']);
+                for (const element of template.content.querySelectorAll('*')) {
+                    if (!allowed.has(element.tagName) || element.namespaceURI !== 'http://www.w3.org/1999/xhtml') {
+                        element.remove();
+                        continue;
+                    }
+                    const href = element.getAttribute('href');
+                    const className = element.getAttribute('class') || '';
+                    for (const attribute of [...element.attributes]) element.removeAttribute(attribute.name);
+                    if (element.tagName === 'A' && href) {
+                        try {
+                            const url = new URL(href, 'https://writingway.invalid/');
+                            if (/^(https?:|mailto:)$/.test(url.protocol)) {
+                                element.setAttribute('href', href);
+                                element.setAttribute('target', '_blank');
+                                element.setAttribute('rel', 'noopener noreferrer');
+                            }
+                        } catch { /* Keep the label of invalid links */ }
+                    }
+                    if ((element.tagName === 'PRE' && className === 'md-code-block') ||
+                        (element.tagName === 'CODE' && /^(md-inline-code|language-\w+)$/.test(className))) {
+                        element.className = className;
+                    }
+                }
+                return template.innerHTML;
             },        // Apply Markdown formatting to selected text in textarea
             applyFormatting(format) {
                 const editor = document.querySelector('.editor-textarea');
@@ -1908,44 +1890,9 @@ document.addEventListener('alpine:init', () => {
                 }
 
                 try {
-                    // Resolve prose prompt text and system prompt (in-memory first, then DB fallback)
-                    const proseInfo = await this.resolveProsePromptInfo();
-                    const prosePromptText = proseInfo && proseInfo.text ? proseInfo.text : null;
-                    const systemPromptText = proseInfo && proseInfo.systemText ? proseInfo.systemText : null;
-
-                    // Get context from context panel
-                    const panelContext = await this.buildContextFromPanel();
-
-                    // Resolve compendium entries and scene summaries from beat mentions
-                    let beatCompEntries = [];
-                    let beatSceneSummaries = [];
-                    try { beatCompEntries = await this.resolveCompendiumEntriesFromBeat(this.beatInput || ''); } catch (e) { beatCompEntries = []; }
-                    try { beatSceneSummaries = await this.resolveSceneSummariesFromBeat(this.beatInput || ''); } catch (e) { beatSceneSummaries = []; }
-
-                    // Merge context
-                    const compMap = new Map();
-                    panelContext.compendiumEntries.forEach(e => compMap.set(e.id, e));
-                    beatCompEntries.forEach(e => compMap.set(e.id, e));
-                    const compEntries = Array.from(compMap.values());
-
-                    const sceneMap = new Map();
-                    panelContext.sceneSummaries.forEach(s => sceneMap.set(s.title, s));
-                    beatSceneSummaries.forEach(s => sceneMap.set(s.title, s));
-                    const sceneSummaries = Array.from(sceneMap.values());
-
-                    let prompt;
-                    if (window.Generation && typeof window.Generation.buildPrompt === 'function') {
-                        // DEBUG: log resolved prose info and options
-                        try { console.debug('[preview] proseInfo=', proseInfo); } catch (e) { }
-                        const optsPreview = { povCharacter: this.povCharacter, pov: this.pov, tense: this.tense, prosePrompt: prosePromptText, systemPrompt: systemPromptText, compendiumEntries: compEntries, sceneSummaries: sceneSummaries, preview: true };
-                        try { console.debug('[preview] buildPrompt opts:', { proseType: typeof optsPreview.prosePrompt, len: optsPreview.prosePrompt ? optsPreview.prosePrompt.length : 0 }); } catch (e) { }
-                        try { console.debug('[preview] prosePrompt raw:', JSON.stringify(optsPreview.prosePrompt)); } catch (e) { }
-                        prompt = window.Generation.buildPrompt(this.beatInput, this.currentScene?.content || '', optsPreview);
-                        try { console.debug('[preview] builtPrompt preview:', String(prompt).slice(0, 600).replace(/\n/g, '\\n')); } catch (e) { }
-                    } else {
-                        // Fallback textual representation if generation module isn't loaded
-                        prompt = `=== PREVIEW PROMPT ===\nBEAT:\n${this.beatInput}\n\nPOV CHARACTER: ${this.povCharacter || ''}\nPOV: ${this.pov}\nTENSE: ${this.tense}\n\n---\n(Scene content below)\n${this.currentScene?.content || ''}\n\n---\n(System prompt)\n${systemPromptText || '(default)'}\n\n---\n(User prompt)\n${prosePromptText || '(none)'}\n`;
-                    }
+                    const prompt = await window.Generation.buildBeatPrompt(
+                        this, this.beatInput, this.currentScene?.content || '', true
+                    );
 
                     // Create a simple overlay showing the prompt in a read-only textarea so the user can inspect/copy it.
                     const overlay = document.createElement('div');
@@ -2050,155 +1997,24 @@ document.addEventListener('alpine:init', () => {
                 return window.ContextPanel ? await window.ContextPanel.resolveProsePromptInfo(this) : { id: null, text: null, source: 'none' };
             },
 
-            async saveScene(opts) {
-                opts = opts || {};
-                // Delegate to extracted save utility when available
-                if (window.Save && typeof window.Save.saveScene === 'function') {
-                    try {
-                        return await window.Save.saveScene(this, opts);
-                    } catch (err) {
-                        // If helper fails, fall through to fallback behavior
-                        console.error('Save helper failed, falling back to inline save:', err);
-                    }
-                }
-
-                // Fallback (inlined) save behavior if save-utils is not loaded or failed
-                if (!this.currentScene) return;
-
-                this.isSaving = true;
-                this.saveStatus = 'Saving...';
-
-
-                const wordCount = this.countWords(this.currentScene.content);
-
-                // Read previous records to detect content changes and mark summary stale if needed
-                let prevContent = null;
-                let prevScene = null;
-                try {
-                    prevContent = await db.content.get(this.currentScene.id);
-                } catch (e) { /* ignore */ }
-                try {
-                    prevScene = await db.scenes.get(this.currentScene.id);
-                } catch (e) { /* ignore */ }
-
-                await db.content.put({
-                    sceneId: this.currentScene.id,
-                    text: this.currentScene.content,
-                    wordCount: wordCount
-                });
-
-                const scenePatch = { modified: new Date() };
-                try {
-                    const contentChanged = prevContent && (prevContent.text || '') !== (this.currentScene.content || '');
-                    // Only mark summary stale automatically during autosave events
-                    if (contentChanged && prevScene && prevScene.summary && opts && opts.autosave) {
-                        scenePatch.summaryStale = true;
-                    }
-                    // (debug log removed)
-                } catch (e) { /* ignore */ }
-
-                // Safe-merge update to avoid removing fields like `summary`.
-                try {
-                    const cur = await db.scenes.get(this.currentScene.id) || {};
-                    const merged = Object.assign({}, cur, scenePatch, { id: this.currentScene.id });
-                    await db.scenes.put(merged);
-                    // (debug log removed)
-                } catch (e) {
-                    // fallback to update if put fails
-                    try { await db.scenes.update(this.currentScene.id, scenePatch); } catch (err) { console.warn('fallback update failed', err); }
-                    try {
-                        const dbScene = await db.scenes.get(this.currentScene.id);
-                    } catch (err) { /* ignore */ }
-                }
-
-                // persist generation options per-scene
-                try {
-                    await db.scenes.update(this.currentScene.id, {
-                        povCharacter: this.povCharacter || '',
-                        pov: this.pov || '3rd person limited',
-                        tense: this.tense || 'past'
-                    });
-                } catch (e) {
-                    console.warn('Failed to persist scene generation options:', e);
-                }
-
-                const sceneIndex = this.scenes.findIndex(s => s.id === this.currentScene.id);
-                if (sceneIndex !== -1) {
-                    this.scenes[sceneIndex].wordCount = wordCount;
-                    if (scenePatch.summaryStale) this.scenes[sceneIndex].summaryStale = true;
-                }
-
-                // Also update in chapter lists
-                for (let ch of this.chapters) {
-                    if (ch.scenes) {
-                        const idx = ch.scenes.findIndex(s => s.id === this.currentScene.id);
-                        if (idx !== -1) ch.scenes[idx].wordCount = wordCount;
-                        if (scenePatch.summaryStale && idx !== -1) ch.scenes[idx].summaryStale = true;
-                    }
-                }
-
-                if (scenePatch.summaryStale) {
-                    try {
-                        if (this.currentScene) this.currentScene.summaryStale = true;
-                    } catch (e) { }
-                }
-
-                this.isSaving = false;
-                this.saveStatus = 'Saved';
-
-                // Periodically check if export reminder should be shown (every 10 saves)
-                if (!this._saveCount) this._saveCount = 0;
-                this._saveCount++;
-                if (this._saveCount % 10 === 0) {
-                    this.checkExportReminder();
-                }
+            async saveScene(options) {
+                return window.Save.saveScene(this, options);
             },
 
-            // Generation action handlers
-            async acceptGeneration() {
-                // Accept — nothing to change, just hide actions and clear buffers
-                this.showGenActions = false;
-                this.showGeneratedHighlight = false;
-                this.lastGenStart = null;
-                this.lastGenText = '';
-                this.lastBeat = '';
-                // ensure scene saved
-                await this.saveScene();
+            acceptGeneration() {
+                window.Generation.clearResult(this);
             },
 
             async retryGeneration() {
-                // Remove the last generated text and re-run generation with same beat
-                // lastGenStart may be 0 (start of content), so only bail when it's null/undefined
-                if (!this.currentScene || this.lastGenStart === null || this.lastGenStart === undefined) return;
-                const content = this.currentScene.content || '';
-                const newContent = content.slice(0, this.lastGenStart);
-                this.currentScene.content = newContent;
-                this.showGenActions = false;
-                this.showGeneratedHighlight = false;
-                // save removal
-                await this.saveScene();
-
-                // restore beat and re-run
-                if (this.lastBeat) {
-                    this.beatInput = this.lastBeat;
-                    await this.generateFromBeat();
-                }
+                return window.Generation.retry(this);
             },
 
             async discardGeneration() {
-                // Remove generated text and clear beat input
-                // lastGenStart may be 0 (start of content), so only bail when it's null/undefined
-                if (!this.currentScene || this.lastGenStart === null || this.lastGenStart === undefined) return;
-                const content = this.currentScene.content || '';
-                const newContent = content.slice(0, this.lastGenStart);
-                this.currentScene.content = newContent;
-                this.showGenActions = false;
-                this.showGeneratedHighlight = false;
-                this.lastGenStart = null;
-                this.lastGenText = '';
-                this.lastBeat = '';
-                this.beatInput = '';
-                await this.saveScene();
+                return window.Generation.discard(this);
+            },
+
+            cancelGeneration() {
+                window.Generation.cancel(this);
             },
 
             countWords(text) {
@@ -2215,7 +2031,7 @@ document.addEventListener('alpine:init', () => {
                 if (window.Editor) window.Editor.handleAutoReplace(this, event);
             },
 
-            // AI Generation (delegates to src/modules/generation.js)
+            // AI Generation
             async loadPromptHistory() {
                 if (window.Generation && typeof window.Generation.loadPromptHistory === 'function') {
                     return window.Generation.loadPromptHistory(this);
@@ -2376,15 +2192,13 @@ document.addEventListener('alpine:init', () => {
                     return;
                 }
 
+                if (!await window.Save.flush(this)) return;
                 this.backupStatus = `Backing up to ${this.backupProviderName()}...`;
                 const result = await window.BackupManager.backupNow(this);
 
                 if (result.success) {
                     this.lastBackupTime = new Date();
                     this.backupStatus = `Backed up to ${this.backupProviderName()}`;
-                    if (result.gistId) {
-                        this.currentProjectGistId = result.gistId;
-                    }
                     window.BackupManager.saveBackupSettings(this);
                     alert(`Backup successful: ${this.backupProviderName()}`);
                 } else {

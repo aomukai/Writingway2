@@ -1,1 +1,6 @@
 *.gguf filter=lfs diff=lfs merge=lfs -text
+/node_modules export-ignore
+/backups export-ignore
+/projects export-ignore
+/project-backups export-ignore
+/*.log export-ignore

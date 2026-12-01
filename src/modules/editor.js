@@ -4,6 +4,7 @@
  */
 
 (function () {
+    const rewrites = new WeakMap();
     const Editor = {
         /**
          * Count words in text (strips HTML tags)
@@ -33,6 +34,7 @@
 
             app.currentScene.content = text.substring(0, start) + char + text.substring(end);
             app.showSpecialChars = false;
+            app.onEditorChange();
 
             app.$nextTick(() => {
                 textarea.focus();
@@ -143,6 +145,8 @@
                         app.rewriteSelectionRange = null;
                     }
                 }
+                app.rewriteScene = app.currentScene;
+                app.rewriteSourceContent = app.currentScene?.content;
                 app.rewriteOutput = '';
                 app.rewritePromptPreview = '';
                 app.rewriteInProgress = false;
@@ -188,28 +192,32 @@
          * @param {Object} app - Alpine app instance
          */
         async performRewrite(app) {
+            if (!app.rewriteOriginalText || app.rewriteInProgress || app.currentScene !== app.rewriteScene) return;
+            const key = app.instanceKey || app;
+            const controller = new AbortController();
+            rewrites.set(key, controller);
+            app.rewriteOutput = '';
+            app.rewriteInProgress = true;
             try {
-                if (!app.rewriteOriginalText) return;
-                if (!window.Generation || typeof window.Generation.streamGeneration !== 'function') {
-                    throw new Error('Generation not available');
-                }
-                app.rewriteOutput = '';
-                app.rewriteInProgress = true;
-                const prompt = this.buildRewritePrompt(app);
-                const result = await window.Generation.streamGeneration(prompt, (token) => {
+                const result = await window.Generation.streamGeneration(this.buildRewritePrompt(app), token => {
+                    controller.signal.throwIfAborted();
+                    if (app.currentScene !== app.rewriteScene) controller.abort();
+                    controller.signal.throwIfAborted();
                     app.rewriteOutput += token;
-                }, app);
-                app.rewriteInProgress = false;
-
-                // Notify user if response was truncated
-                if (result?.finishReason === 'length' || result?.finishReason === 'MAX_TOKENS') {
-                    console.warn('⚠️ Rewrite hit token limit');
-                    alert('⚠️ The generation reached the token limit and may be incomplete.\n\nTip: Increase "Max Length" in AI Settings (⚙️) for longer responses.');
+                }, app, { signal: controller.signal });
+                if (!controller.signal.aborted && ['length', 'MAX_TOKENS'].includes(result?.finishReason)) {
+                    alert('The response reached Max Length and may be incomplete.');
                 }
-            } catch (e) {
-                console.error('performRewrite error', e);
-                app.rewriteInProgress = false;
-                alert('Rewrite failed: ' + (e && e.message ? e.message : e));
+            } catch (error) {
+                if (!controller.signal.aborted) {
+                    app.rewriteOutput = '';
+                    alert('Rewrite failed: ' + error.message);
+                }
+            } finally {
+                if (rewrites.get(key) === controller) {
+                    rewrites.delete(key);
+                    app.rewriteInProgress = false;
+                }
             }
         },
 
@@ -219,7 +227,11 @@
          */
         async acceptRewrite(app) {
             try {
-                if (!app.currentScene || !app.rewriteOutput) return;
+                if (!app.currentScene || !app.rewriteOutput || app.rewriteInProgress) return;
+                if (app.currentScene !== app.rewriteScene || app.currentScene.content !== app.rewriteSourceContent) {
+                    alert('The scene changed. Select the passage again to start a new rewrite.');
+                    return;
+                }
 
                 const editor = document.querySelector('.editor-textarea');
                 if (editor && editor.tagName === 'TEXTAREA') {
@@ -272,6 +284,13 @@
          * @param {Object} app - Alpine app instance
          */
         discardRewrite(app) {
+            const key = app.instanceKey || app;
+            rewrites.get(key)?.abort();
+            rewrites.delete(key);
+            app.rewriteInProgress = false;
+            app.rewriteScene = null;
+            app.rewriteSourceContent = null;
+            app.rewriteSelectionRange = null;
             app.showRewriteModal = false;
             app.showRewritePromptList = false;
             app.selectedRewritePromptId = null;

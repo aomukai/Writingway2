@@ -151,10 +151,19 @@
          * @param {Object} app - Alpine app instance
          * @param {string} projectId - ID of project to select
          */
-        async selectProject(app, projectId) {
+        async selectProject(app, projectId, { restored = false } = {}) {
             const proj = await db.projects.get(projectId);
-            if (!proj) return;
+            if (!proj || (!restored && !await window.Save.flush(app))) return false;
+            window.Generation.leaveScene(app);
+            if (app.currentProject?.id !== projectId) {
+                app.beatInput = '';
+                app.beatCompendiumMap = {};
+                app.beatSceneMap = {};
+            }
+            app.currentScene = null;
+            app.saveStatus = 'Saved';
             app.currentProject = proj;
+            window.BackupManager?.selectProject(app, projectId);
             app.selectedProjectId = proj.id;
             // persist last opened project
             try { localStorage.setItem('writingway:lastProject', proj.id); } catch (e) { }
@@ -173,6 +182,7 @@
             } else {
                 app.currentScene = null;
             }
+            return true;
         },
 
         /**
@@ -271,35 +281,42 @@
             }
         },
 
+        async closeProject(app) {
+            app.currentProject = null;
+            app.showProjectsView = true;
+            window.Generation.cancel(app);
+            clearTimeout(app.saveTimeout);
+            app.saveTimeout = null;
+
+            // Wait for the editor to unmount before changing its nested visibility state.
+            await Alpine.nextTick();
+            if (app.currentProject) return;
+            window.Generation.leaveScene(app);
+            app.currentScene = null;
+            app.currentChapter = null;
+            app.selectedProjectId = null;
+            app.currentProjectGistId = '';
+            app.chapters = [];
+            app.scenes = [];
+            app.saveStatus = 'Saved';
+        },
+
         /**
          * Delete a project and all its associated data
          * @param {Object} app - Alpine app instance
          * @param {string} projectId - ID of project to delete
          */
         async deleteProject(app, projectId) {
-            if (!projectId) return;
+            if (!projectId || (window.TabSync && !window.TabSync.isPrimaryTab())) return;
 
             const project = await db.projects.get(projectId);
             if (!project) return;
 
-            const confirmed = confirm(`Are you sure you want to delete "${project.name}"?\n\nThis will permanently delete:\n• All chapters and scenes\n• All compendium entries\n• All prompts\n• Workshop sessions\n\nThis cannot be undone!`);
+            const confirmed = confirm(`Are you sure you want to delete "${project.name}"?\n\nThis will permanently delete:\n• All chapters and scenes\n• All compendium entries\n• All prompts and prompt history\n• Codex entries and workshop sessions\n\nExported files and backups are kept.`);
             if (!confirmed) return;
 
             try {
-                // Delete all related data
-                await db.chapters.where('projectId').equals(projectId).delete();
-
-                const scenes = await db.scenes.where('projectId').equals(projectId).toArray();
-                for (const scene of scenes) {
-                    await db.content.where('sceneId').equals(scene.id).delete();
-                }
-                await db.scenes.where('projectId').equals(projectId).delete();
-
-                await db.compendium.where('projectId').equals(projectId).delete();
-                await db.prompts.where('projectId').equals(projectId).delete();
-
-                // Delete project itself
-                await db.projects.delete(projectId);
+                await window.ProjectData.remove(projectId);
 
                 // Broadcast project deletion
                 if (window.TabSync) {
@@ -311,19 +328,22 @@
                 // Reload projects list
                 await this.loadProjects(app);
 
-                // If we deleted the current project, clear it
-                if (app.currentProject && app.currentProject.id === projectId) {
-                    app.currentProject = null;
-                    app.chapters = [];
-                    app.scenes = [];
-                    app.currentScene = null;
-                }
+                if (app.currentProject?.id === projectId) await this.closeProject(app);
 
                 // Remove from localStorage if it was the last project
                 const lastProjectId = localStorage.getItem('writingway:lastProject');
                 if (lastProjectId === projectId) {
                     localStorage.removeItem('writingway:lastProject');
                 }
+
+                for (const key of [
+                    `writingway:proj:${projectId}:prosePrompt`,
+                    `writingway:contextPanel:${projectId}`,
+                    `writingway:backupGist:${projectId}`,
+                    `workshopPrompt_${projectId}`,
+                    `writingway:lastExport:${projectId}`,
+                    `writingway:exportReminderDismissed:${projectId}`
+                ]) localStorage.removeItem(key);
 
                 alert(`Project "${project.name}" has been deleted.`);
             } catch (e) {

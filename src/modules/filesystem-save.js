@@ -25,88 +25,31 @@
         }
     }
 
-    async function getSceneContent(sceneId) {
-        let content = null;
-        try { content = await db.content.get(sceneId); } catch (e) { content = null; }
-        if (!content) {
-            try { content = await db.content.where('sceneId').equals(sceneId).first(); } catch (e) { content = null; }
-        }
-        return content ? (content.text || '') : '';
-    }
-
-    async function listByProject(tableName, projectId, sortField) {
-        try {
-            if (!db[tableName]) return [];
-            if (sortField) return await db[tableName].where('projectId').equals(projectId).sortBy(sortField);
-            return await db[tableName].where('projectId').equals(projectId).toArray();
-        } catch (e) {
-            console.warn(`Failed to load ${tableName} for filesystem save:`, e);
-            return [];
-        }
-    }
-
     async function buildProjectSnapshot(app) {
-        if (!app || !app.currentProject) {
-            throw new Error('No project selected');
-        }
-
-        const projectId = app.currentProject.id;
-        const project = await db.projects.get(projectId);
-        if (!project) {
-            throw new Error('Project not found');
-        }
-
-        const chapters = await listByProject('chapters', projectId, 'order');
-        const scenes = await listByProject('scenes', projectId, 'order');
-        const compendium = await listByProject('compendium', projectId);
-        const prompts = await listByProject('prompts', projectId);
-        const codex = await listByProject('codex', projectId);
-        const promptHistory = await listByProject('promptHistory', projectId);
-        const workshopSessions = await listByProject('workshopSessions', projectId, 'updatedAt');
-
-        const sceneContents = {};
-        for (const scene of scenes) {
-            sceneContents[scene.id] = await getSceneContent(scene.id);
-        }
-
-        return {
-            version: '2.1-filesystem',
-            exportedAt: new Date().toISOString(),
-            project,
-            chapters,
-            scenes,
-            sceneContents,
-            compendium,
-            prompts,
-            codex,
-            promptHistory,
-            workshopSessions
-        };
+        if (!app?.currentProject) throw new Error('No project selected');
+        return window.ProjectData.snapshot(app.currentProject.id);
     }
 
-    async function saveCurrentProject(app, options = {}) {
+    async function saveCurrentProject(app) {
         if (!app || !app.currentProject) {
             return { ok: false, error: 'No project selected' };
         }
 
-        const allowReadOnly = !!options.allowReadOnly;
-
-        if (!allowReadOnly && window.TabSync && !window.TabSync.isPrimaryTab()) {
-            return { ok: false, error: 'Cannot save to disk from a read-only tab' };
-        }
-
+        if (app.filesystemSaving) return { ok: false, error: 'Disk save already in progress' };
+        const projectId = app.currentProject.id;
         app.filesystemSaving = true;
         setFilesystemSaveMessage(app, 'Saving to disk...', 'info');
 
         try {
-            if (window.Save && typeof window.Save.saveScene === 'function' && app.currentScene) {
-                const saved = await window.Save.saveScene(app, { autosave: false, allowReadOnly });
+            const canEdit = !window.TabSync || window.TabSync.isPrimaryTab();
+            if (canEdit && app.currentScene) {
+                const saved = await window.Save.saveScene(app);
                 if (!saved) {
                     throw new Error(app.saveStatus || 'Scene save failed');
                 }
             }
 
-            const snapshot = await buildProjectSnapshot(app);
+            const snapshot = await window.ProjectData.snapshot(projectId);
             const response = await fetch(SAVE_ENDPOINT, {
                 method: 'POST',
                 headers: {

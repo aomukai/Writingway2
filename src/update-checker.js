@@ -5,7 +5,7 @@
     const UpdateChecker = {
         // Build timestamp - update this when you push a new version
         // This represents when this version was created
-        buildDate: new Date('2026-12-01T20:42:00Z').getTime(), // Update before each push
+        buildDate: new Date('2026-12-01T21:49:06Z').getTime(), // Update before each push
 
         // GitHub repository info
         repoOwner: 'aomukai',
@@ -13,7 +13,7 @@
         branch: 'main',
 
         // Updater service endpoint
-        updaterUrl: 'http://127.0.0.1:8001',
+        updaterUrl: '/api/update',
 
         /**
          * Check for updates by comparing commit dates
@@ -24,8 +24,7 @@
                 // Fetch latest commit from the main branch
                 const response = await fetch(`https://api.github.com/repos/${this.repoOwner}/${this.repoName}/commits/${this.branch}`);
                 if (!response.ok) {
-                    console.log('Could not check for updates:', response.status);
-                    return null;
+                    throw new Error(`GitHub returned HTTP ${response.status}`);
                 }
 
                 const commit = await response.json();
@@ -34,14 +33,16 @@
                 // If buildDate is invalid (still has placeholder), use a very old date
                 const localBuildDate = isNaN(this.buildDate) ? 0 : this.buildDate;
 
-                if (commitDate > localBuildDate) {
+                const status = await this.getUpdateStatus();
+                if (commit.sha !== status?.appliedSha && commitDate > localBuildDate) {
                     const commitShort = commit.sha.substring(0, 7);
                     return {
                         version: commitShort,
+                        sha: commit.sha,
                         commitDate: new Date(commitDate).toLocaleDateString(),
                         message: commit.commit.message.split('\n')[0], // First line only
                         url: commit.html_url,
-                        downloadUrl: `https://github.com/${this.repoOwner}/${this.repoName}/archive/refs/heads/${this.branch}.zip`,
+                        downloadUrl: `https://github.com/${this.repoOwner}/${this.repoName}/archive/${commit.sha}.zip`,
                         notes: `Latest commit: ${commit.commit.message}`,
                         publishedAt: new Date(commitDate).toLocaleDateString()
                     };
@@ -49,44 +50,18 @@
 
                 return null; // No update available
             } catch (error) {
-                console.error('Error checking for updates:', error);
+                throw new Error('Could not check for updates', { cause: error });
+            }
+        },
+
+        async getUpdateStatus() {
+            try {
+                const response = await fetch(`${this.updaterUrl}/status`, {
+                    signal: AbortSignal.timeout(2000)
+                });
+                return response.ok ? await response.json() : null;
+            } catch {
                 return null;
-            }
-        },
-
-        /**
-         * Check if the updater service is running
-         * @returns {Promise<boolean>}
-         */
-        async isUpdaterAvailable() {
-            try {
-                const response = await fetch(`${this.updaterUrl}/health`, {
-                    method: 'GET',
-                    signal: AbortSignal.timeout(2000)
-                });
-                return response.ok;
-            } catch (error) {
-                return false;
-            }
-        },
-
-        /**
-         * Check if an update is already staged
-         * @returns {Promise<boolean>}
-         */
-        async isUpdateStaged() {
-            try {
-                const response = await fetch(`${this.updaterUrl}/update/status`, {
-                    method: 'GET',
-                    signal: AbortSignal.timeout(2000)
-                });
-                if (response.ok) {
-                    const data = await response.json();
-                    return data.ready === true;
-                }
-                return false;
-            } catch (error) {
-                return false;
             }
         },
 
@@ -94,11 +69,12 @@
          * Download update via the updater service
          * @returns {Promise<{success: boolean, message: string}>}
          */
-        async downloadUpdate() {
+        async downloadUpdate(sha) {
             try {
-                const response = await fetch(`${this.updaterUrl}/update/download`, {
+                const response = await fetch(`${this.updaterUrl}/download`, {
                     method: 'POST',
-                    headers: { 'Content-Type': 'application/json' }
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ sha })
                 });
 
                 const data = await response.json();
@@ -117,17 +93,20 @@
         },
 
         /**
-         * Clear staged update
-         * @returns {Promise<boolean>}
+         * Clear the staged download and refresh its UI state.
          */
-        async clearUpdate() {
+        async clearUpdate(app) {
             try {
-                const response = await fetch(`${this.updaterUrl}/update/clear`, {
-                    method: 'POST'
+                const response = await fetch(`${this.updaterUrl}/clear`, {
+                    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}'
                 });
-                return response.ok;
+                const data = await response.json();
+                if (!response.ok || !data.ok) throw new Error(data.error || 'Could not clear the staged update');
+                app.updateAvailable.updateStaged = false;
+                app.updateAvailable.downloadSuccess = false;
+                app.updateAvailable.downloadError = null;
             } catch (error) {
-                return false;
+                app.updateAvailable.downloadError = error.message;
             }
         },
 
@@ -140,8 +119,9 @@
             if (!updateInfo) return;
 
             // Check if updater service is available
-            const updaterAvailable = await this.isUpdaterAvailable();
-            const updateStaged = updaterAvailable ? await this.isUpdateStaged() : false;
+            const status = await this.getUpdateStatus();
+            const updaterAvailable = status?.ok === true;
+            const updateStaged = status?.ready === true;
 
             app.updateAvailable = {
                 ...updateInfo,
@@ -165,7 +145,7 @@
             app.updateAvailable.downloadError = null;
             app.updateAvailable.downloadSuccess = false;
 
-            const result = await this.downloadUpdate();
+            const result = await this.downloadUpdate(app.updateAvailable.sha);
 
             app.updateAvailable.downloading = false;
 

@@ -13,7 +13,15 @@
 
         window.__test.getApp = function () {
             const el = document.querySelector('[x-data="app"]');
-            return (el && el.__x && el.__x.$data) ? el.__x.$data : null;
+            if (!el || !window.Alpine) return null;
+            const app = Alpine.$data(el);
+            return new Proxy(app, {
+                get(target, key) {
+                    if (key === '$root') return el;
+                    if (key === '$nextTick') return Alpine.nextTick;
+                    return Reflect.get(target, key);
+                }
+            });
         };
 
         window.__test.seedProject = async function (name) {
@@ -46,12 +54,6 @@
                 return true;
             }
             return false;
-        };
-
-        window.__test.getLastGen = function () {
-            const app = window.__test.getApp();
-            if (!app) return null;
-            return { lastGenStart: app.lastGenStart, lastGenText: app.lastGenText, lastBeat: app.lastBeat };
         };
 
         window.__test.triggerGenerate = async function (beat) {

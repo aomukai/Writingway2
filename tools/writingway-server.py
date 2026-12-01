@@ -2,7 +2,7 @@
 """
 Writingway app server.
 
-Serves the repo as static files and exposes a small JSON API for
+Serves the app assets and exposes a small JSON API for
 filesystem-backed project saves.
 """
 
@@ -23,14 +23,15 @@ from datetime import datetime, timezone
 from http import HTTPStatus
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import parse_qs, unquote, urlparse
+
+from writingway_update import clear_update, safe_child, stage_update, update_status, write_json
 
 
 HOST = "127.0.0.1"
 PORT = 8000
 ROOT = Path(__file__).resolve().parent.parent
 PROJECTS_DIR = ROOT / "projects"
-BACKUPS_DIR = ROOT / "project-backups"
 MODELS_DIR = ROOT / "models"
 LLAMA_DIR = ROOT / "llama"
 LLAMA_RELEASE_API = "https://api.github.com/repos/ggml-org/llama.cpp/releases/latest"
@@ -50,17 +51,22 @@ def sanitize_filename(value: str) -> str:
     return safe[:80] or "project"
 
 
+def validated_project_id(value) -> str:
+    if not isinstance(value, (str, int)) or isinstance(value, bool) or not re.fullmatch(
+        r"[A-Za-z0-9_-]{1,80}", str(value)
+    ) or re.fullmatch(r"(?i:CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])", str(value)):
+        raise ValueError("Invalid project ID")
+    return str(value)
+
+
 def project_filename(project: dict) -> str:
-    project_id = str(project.get("id") or "").strip()
-    if not project_id:
-        raise ValueError("Project id is required")
+    project_id = validated_project_id(project.get("id"))
     safe_name = sanitize_filename(str(project.get("name") or "project"))
     return f"{safe_name}--{project_id}.json"
 
 
 def project_backup_dir(project_id: str) -> Path:
-    safe_project_id = sanitize_filename(project_id)
-    return BACKUPS_DIR / safe_project_id
+    return safe_child(ROOT, "project-backups", validated_project_id(project_id))
 
 
 def runtime_platform() -> tuple[str, str]:
@@ -137,14 +143,11 @@ def runtime_info() -> dict:
     }
 
 
-def backup_filename(project: dict, exported_at: str | None = None) -> str:
-    project_id = str(project.get("id") or "").strip()
-    if not project_id:
-        raise ValueError("Project id is required")
+def backup_filename(project: dict) -> str:
+    project_id = validated_project_id(project.get("id"))
     safe_name = sanitize_filename(str(project.get("name") or "project"))
-    timestamp = exported_at or datetime.now(timezone.utc).isoformat()
-    timestamp = timestamp.replace(":", "-").replace(".", "-").replace("+00:00", "Z")
-    return f"{timestamp}--{safe_name}--{sanitize_filename(project_id)}.json"
+    timestamp = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H-%M-%S-%fZ")
+    return f"{timestamp}--{safe_name}--{project_id}.json"
 
 
 def github_json(url: str) -> dict:
@@ -220,15 +223,29 @@ def download_file(url: str, destination: Path) -> None:
         shutil.copyfileobj(response, out_file)
 
 
+def archive_path_check(root, name):
+    if any(part == ".." for part in name.replace("\\", "/").split("/")) or "\\" in name or ":" in name:
+        raise ValueError("Invalid archive member path")
+    safe_child(root, name)
+
+
 def extract_archive(archive_path: Path, target_dir: Path) -> None:
     with tempfile.TemporaryDirectory() as temp_dir_str:
         temp_dir = Path(temp_dir_str)
 
         if archive_path.name.endswith(".zip"):
             with zipfile.ZipFile(archive_path, "r") as archive:
+                for member in archive.infolist():
+                    if stat.S_ISLNK(member.external_attr >> 16):
+                        raise ValueError("Linked archive entries are not supported")
+                    archive_path_check(temp_dir, member.filename)
                 archive.extractall(temp_dir)
         elif archive_path.name.endswith(".tar.gz") or archive_path.name.endswith(".tgz"):
             with tarfile.open(archive_path, "r:gz") as archive:
+                for member in archive.getmembers():
+                    if not (member.isdir() or member.isfile()):
+                        raise ValueError("Unsupported archive entry")
+                    archive_path_check(temp_dir, member.name)
                 archive.extractall(temp_dir)
         else:
             raise RuntimeError(f"Unsupported archive type: {archive_path.name}")
@@ -279,9 +296,12 @@ def install_llama_cpp(variant: str) -> dict:
     asset = select_llama_asset(release.get("assets") or [], platform_id, arch, variant)
     asset_name = str(asset.get("name") or "")
     asset_url = str(asset.get("browser_download_url") or "")
-    if not asset_name or not asset_url:
+    if not asset_name or Path(asset_name).name != asset_name or any(c in asset_name for c in "\\:") or (
+        urlparse(asset_url).scheme != "https" or urlparse(asset_url).hostname != "github.com"
+    ):
         raise RuntimeError("Selected llama.cpp release asset is missing download metadata.")
 
+    safe_child(ROOT, "llama")
     LLAMA_DIR.mkdir(parents=True, exist_ok=True)
 
     with tempfile.TemporaryDirectory() as temp_dir_str:
@@ -304,13 +324,61 @@ def install_llama_cpp(variant: str) -> dict:
     }
 
 
+FILES_LOCK = threading.Lock()
+UPDATE_LOCK = threading.Lock()
+INSTALL_LOCK = threading.Lock()
+MAX_JSON = 128 * 1024 * 1024
+
+
 class WritingwayHandler(SimpleHTTPRequestHandler):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, directory=str(ROOT), **kwargs)
 
     def end_headers(self):
         self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Cross-Origin-Resource-Policy", "same-origin")
+        self.send_header("Referrer-Policy", "no-referrer")
         super().end_headers()
+
+    def authorize(self, *, json_post=False):
+        port = self.server.server_port
+        allowed = {f"localhost:{port}", f"127.0.0.1:{port}"}
+        host = self.headers.get("Host", "")
+        origin = self.headers.get("Origin")
+        if host not in allowed or (origin is not None and origin != f"http://{host}") or (
+            self.headers.get("Sec-Fetch-Site") in {"cross-site", "same-site"}
+        ):
+            self.respond_json(HTTPStatus.FORBIDDEN, {"ok": False, "error": "Local Writingway requests only"})
+            return False
+        if json_post and (self.headers.get_content_type() != "application/json" or origin != f"http://{host}"):
+            self.respond_json(HTTPStatus.FORBIDDEN, {"ok": False, "error": "Expected a same-origin JSON request"})
+            return False
+        return True
+
+    def send_head(self):
+        if not self.authorize():
+            return None
+        path = unquote(urlparse(self.path).path)
+        if path == "/":
+            self.send_response(HTTPStatus.FOUND)
+            self.send_header("Location", "/main.html")
+            self.end_headers()
+            return None
+        parts = path.lstrip("/").split("/")
+        allowed = path in {"/main.html", "/favicon.ico"} or (
+            len(parts) > 1 and parts[0] == "src" and "\\" not in path and ":" not in path and "\x00" not in path and
+            not any(not part or part.startswith(".") for part in parts) and
+            Path(parts[-1]).suffix in {".js", ".css", ".html", ".map"}
+        )
+        if allowed:
+            try:
+                if safe_child(ROOT, *parts).is_file():
+                    return super().send_head()
+            except (OSError, ValueError):
+                pass
+        self.send_error(HTTPStatus.NOT_FOUND)
+        return None
 
     def respond_json(self, status: int, payload: dict) -> None:
         body = json_bytes(payload)
@@ -321,6 +389,8 @@ class WritingwayHandler(SimpleHTTPRequestHandler):
         self.wfile.write(body)
 
     def do_GET(self):
+        if not self.authorize():
+            return
         parsed = urlparse(self.path)
 
         if parsed.path == "/api/health":
@@ -342,9 +412,26 @@ class WritingwayHandler(SimpleHTTPRequestHandler):
         if parsed.path == "/api/get-backup":
             self.handle_get_backup(parsed.query)
             return
+        if parsed.path == "/api/update/status":
+            self.run_update_action(update_status)
+            return
         super().do_GET()
 
     def do_POST(self):
+        if not self.authorize(json_post=True):
+            return
+        if self.path in {"/api/update/download", "/api/update/clear"}:
+            payload = self.read_json_payload()
+            if payload is not None:
+                action = (lambda: stage_update(payload.get("sha"))) if self.path.endswith("/download") else clear_update
+                if not UPDATE_LOCK.acquire(blocking=False):
+                    self.respond_json(HTTPStatus.CONFLICT, {"ok": False, "error": "An update action is in progress"})
+                    return
+                try:
+                    self.run_update_action(action)
+                finally:
+                    UPDATE_LOCK.release()
+            return
         if self.path == "/api/save-project":
             self.handle_save_project()
             return
@@ -359,138 +446,66 @@ class WritingwayHandler(SimpleHTTPRequestHandler):
             return
         self.respond_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "Not found"})
 
-    def handle_save_project(self):
+    def run_update_action(self, action):
         try:
-            length = int(self.headers.get("Content-Length", "0"))
-        except ValueError:
-            self.respond_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "Invalid Content-Length"})
-            return
-
-        if length <= 0:
-            self.respond_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "Request body is required"})
-            return
-
-        try:
-            raw = self.rfile.read(length)
-            payload = json.loads(raw.decode("utf-8"))
-        except json.JSONDecodeError:
-            self.respond_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "Invalid JSON"})
-            return
-
-        project = payload.get("project") if isinstance(payload, dict) else None
-        if not isinstance(project, dict):
-            self.respond_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "Missing project payload"})
-            return
-
-        try:
-            PROJECTS_DIR.mkdir(parents=True, exist_ok=True)
-            filename = project_filename(project)
-            target = PROJECTS_DIR / filename
-            project_id = str(project.get("id"))
-
-            for existing in PROJECTS_DIR.glob(f"*--{project_id}.json"):
-                if existing != target and existing.exists():
-                    existing.unlink()
-
-            payload["filesystemSavedAt"] = datetime.now(timezone.utc).isoformat()
-            payload["filesystemSaveVersion"] = 1
-
-            with tempfile.NamedTemporaryFile(
-                "w",
-                encoding="utf-8",
-                dir=str(PROJECTS_DIR),
-                delete=False,
-                suffix=".tmp",
-            ) as tmp_file:
-                json.dump(payload, tmp_file, ensure_ascii=False, indent=2)
-                tmp_file.write("\n")
-                temp_name = tmp_file.name
-
-            os.replace(temp_name, target)
-
-            self.respond_json(
-                HTTPStatus.OK,
-                {
-                    "ok": True,
-                    "path": str(target.relative_to(ROOT)),
-                    "filename": filename,
-                },
-            )
-        except Exception as exc:
-            self.respond_json(
-                HTTPStatus.INTERNAL_SERVER_ERROR,
-                {"ok": False, "error": str(exc)},
-            )
+            self.respond_json(HTTPStatus.OK, {"ok": True, **(action() or {})})
+        except Exception as error:
+            self.respond_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(error)})
 
     def read_json_payload(self) -> dict | None:
         try:
             length = int(self.headers.get("Content-Length", "0"))
-        except ValueError:
-            self.respond_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "Invalid Content-Length"})
+            if not 0 < length <= MAX_JSON:
+                raise ValueError("Invalid body size")
+            payload = json.loads(self.rfile.read(length).decode("utf-8"))
+            if not isinstance(payload, dict):
+                raise ValueError("Expected a JSON object")
+            return payload
+        except (ValueError, UnicodeError):
+            self.respond_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "Invalid JSON request"})
             return None
 
-        if length <= 0:
-            self.respond_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "Request body is required"})
-            return None
-
-        try:
-            raw = self.rfile.read(length)
-            payload = json.loads(raw.decode("utf-8"))
-        except json.JSONDecodeError:
-            self.respond_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "Invalid JSON"})
-            return None
-        return payload
-
-    def handle_create_backup(self):
+    def save_snapshot(self, *, backup=False):
         payload = self.read_json_payload()
         if payload is None:
             return
-
-        project = payload.get("project") if isinstance(payload, dict) else None
-        if not isinstance(project, dict):
-            self.respond_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "Missing project payload"})
-            return
-
         try:
-            project_id = str(project.get("id") or "").strip()
-            if not project_id:
-                raise ValueError("Project id is required")
+            project = payload.get("project")
+            if not isinstance(project, dict):
+                raise ValueError("Missing project payload")
+            project_id = validated_project_id(project.get("id"))
+            with FILES_LOCK:
+                folder = project_backup_dir(project_id) if backup else safe_child(ROOT, "projects")
+                folder.mkdir(parents=True, exist_ok=True)
+                filename = backup_filename(project) if backup else project_filename(project)
+                target = safe_child(folder, filename)
+                timestamp = datetime.now(timezone.utc).isoformat()
+                key = "localBackup" if backup else "filesystemSave"
+                payload["localBackupSavedAt" if backup else "filesystemSavedAt"] = timestamp
+                payload[f"{key}Version"] = 1
+                write_json(target, payload)
+                if not backup:
+                    # Keep any previous snapshot until its replacement is on disk.
+                    for old in folder.glob(f"*--{project_id}.json"):
+                        if old != target and not old.is_symlink() and old.is_file():
+                            try:
+                                old.unlink()
+                            except OSError:
+                                pass
+            result = {"ok": True, "path": str(target.relative_to(ROOT)), "filename": filename}
+            if backup:
+                result.update(backupId=filename, timestamp=timestamp)
+            self.respond_json(HTTPStatus.OK, result)
+        except ValueError as error:
+            self.respond_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(error)})
+        except OSError:
+            self.respond_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"ok": False, "error": "Could not write the project snapshot"})
 
-            backup_dir = project_backup_dir(project_id)
-            backup_dir.mkdir(parents=True, exist_ok=True)
-            filename = backup_filename(project, payload.get("exportedAt"))
-            target = backup_dir / filename
+    def handle_save_project(self):
+        self.save_snapshot()
 
-            payload["localBackupSavedAt"] = datetime.now(timezone.utc).isoformat()
-            payload["localBackupVersion"] = 1
-
-            with tempfile.NamedTemporaryFile(
-                "w",
-                encoding="utf-8",
-                dir=str(backup_dir),
-                delete=False,
-                suffix=".tmp",
-            ) as tmp_file:
-                json.dump(payload, tmp_file, ensure_ascii=False, indent=2)
-                tmp_file.write("\n")
-                temp_name = tmp_file.name
-
-            os.replace(temp_name, target)
-
-            self.respond_json(
-                HTTPStatus.OK,
-                {
-                    "ok": True,
-                    "backupId": filename,
-                    "path": str(target.relative_to(ROOT)),
-                    "timestamp": payload["localBackupSavedAt"],
-                },
-            )
-        except Exception as exc:
-            self.respond_json(
-                HTTPStatus.INTERNAL_SERVER_ERROR,
-                {"ok": False, "error": str(exc)},
-            )
+    def handle_create_backup(self):
+        self.save_snapshot(backup=True)
 
     def handle_install_llama(self):
         payload = self.read_json_payload()
@@ -499,7 +514,8 @@ class WritingwayHandler(SimpleHTTPRequestHandler):
 
         variant = str(payload.get("variant") or "cpu").strip().lower()
         try:
-            self.respond_json(HTTPStatus.OK, install_llama_cpp(variant))
+            with INSTALL_LOCK:
+                self.respond_json(HTTPStatus.OK, install_llama_cpp(variant))
         except Exception as exc:
             self.respond_json(
                 HTTPStatus.INTERNAL_SERVER_ERROR,
@@ -528,6 +544,8 @@ class WritingwayHandler(SimpleHTTPRequestHandler):
             backups = []
             if backup_dir.exists():
                 for backup_file in sorted(backup_dir.glob("*.json"), reverse=True):
+                    if backup_file.is_symlink() or not backup_file.is_file():
+                        continue
                     stat = backup_file.stat()
                     backups.append(
                         {
@@ -539,6 +557,8 @@ class WritingwayHandler(SimpleHTTPRequestHandler):
                     )
 
             self.respond_json(HTTPStatus.OK, {"ok": True, "backups": backups})
+        except ValueError as exc:
+            self.respond_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(exc)})
         except Exception as exc:
             self.respond_json(
                 HTTPStatus.INTERNAL_SERVER_ERROR,
@@ -553,12 +573,14 @@ class WritingwayHandler(SimpleHTTPRequestHandler):
             self.respond_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "Missing projectId or backupId"})
             return
 
-        if Path(backup_id).name != backup_id:
+        if not backup_id.endswith(".json") or Path(backup_id).name != backup_id or any(
+            char in backup_id for char in "\\:\x00"
+        ):
             self.respond_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "Invalid backupId"})
             return
 
         try:
-            backup_file = project_backup_dir(project_id) / backup_id
+            backup_file = safe_child(project_backup_dir(project_id), backup_id)
             if not backup_file.exists() or not backup_file.is_file():
                 self.respond_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "Backup not found"})
                 return
@@ -567,6 +589,8 @@ class WritingwayHandler(SimpleHTTPRequestHandler):
                 backup = json.load(f)
 
             self.respond_json(HTTPStatus.OK, {"ok": True, "backup": backup})
+        except ValueError as exc:
+            self.respond_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(exc)})
         except Exception as exc:
             self.respond_json(
                 HTTPStatus.INTERNAL_SERVER_ERROR,
@@ -574,11 +598,11 @@ class WritingwayHandler(SimpleHTTPRequestHandler):
             )
 
 
-def main():
-    PROJECTS_DIR.mkdir(parents=True, exist_ok=True)
-    BACKUPS_DIR.mkdir(parents=True, exist_ok=True)
-    server = ThreadingHTTPServer((HOST, PORT), WritingwayHandler)
-    print(f"Writingway server running at http://{HOST}:{PORT}")
+def main(port=PORT):
+    safe_child(ROOT, "projects").mkdir(exist_ok=True)
+    safe_child(ROOT, "project-backups").mkdir(exist_ok=True)
+    server = ThreadingHTTPServer((HOST, port), WritingwayHandler)
+    print(f"Writingway server running at http://{HOST}:{server.server_port}", flush=True)
     print(f"Project saves will be written to {PROJECTS_DIR}")
     try:
         server.serve_forever()

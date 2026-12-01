@@ -52,14 +52,10 @@ async function run() {
     const foo = { id: 'foo', title: 'Foo', body: 'Foo is a knight.' };
     const bar = { id: 'bar', title: 'Bar', body: 'Bar is a mage.' };
     const scene = { id: 'battle', title: 'The First Battle', summary: 'They fought before.' };
-    const entries = { foo, bar };
-    sandbox.db = {
-        compendium: {
-            get: async id => entries[id],
-            where: () => ({ equals: () => ({ filter: () => ({ toArray: async () => [] }) }) })
-        },
-        scenes: { get: async id => id === scene.id ? scene : undefined }
-    };
+    const rows = items => ({
+        where: () => ({ equals: () => ({ toArray: async () => items }) })
+    });
+    sandbox.db = { compendium: rows([foo, bar]), scenes: rows([scene]) };
     const app = {
         currentProject: { id: 'test-project' },
         beatCompendiumMap: { Foo: 'foo', Bar: 'bar' },
@@ -73,12 +69,27 @@ async function run() {
     assert.equal(compendiumEntries[0].id, 'foo');
     assert.equal(compendiumEntries[1].id, 'bar');
     assert.equal(sceneSummaries.length, 1);
+    assert.equal(sceneSummaries[0].id, scene.id);
     assert.equal(sceneSummaries[0].title, scene.title);
     assert.equal(sceneSummaries[0].summary, scene.summary);
     checkBeat(rawBeat, 'Let Foo attack Bar again, as in The First Battle. Foo wins.', {
         compendiumEntries, sceneSummaries
     });
     assert.equal((await resolver.resolveCompendiumEntriesFromBeat(app, rawBeat)).length, 2);
+    const sameTitle = { id: 'earlier-battle', title: scene.title, summary: 'Another fight.' };
+    const panelScene = { ...scene, summary: 'Full manuscript context' };
+    const prompt = await sandbox.window.Generation.buildBeatPrompt({
+        ...app,
+        resolveProsePromptInfo: async () => ({}),
+        buildContextFromPanel: async () => ({ compendiumEntries: [foo], sceneSummaries: [panelScene, sameTitle] }),
+        resolveCompendiumEntriesFromBeat: beat => resolver.resolveCompendiumEntriesFromBeat({ ...app, beatCompendiumMap: {} }, beat),
+        resolveSceneSummariesFromBeat: beat => resolver.resolveSceneSummariesFromBeat({ ...app, beatSceneMap: {} }, beat)
+    }, rawBeat, '');
+    const context = prompt.messages[1].content;
+    assert.equal(context.match(/-- Foo --/g).length, 1);
+    assert.equal(context.match(/-- The First Battle --/g).length, 2);
+    assert.ok(context.includes('Full manuscript context'));
+    assert.ok(!context.includes('They fought before.'));
     console.log('Generation.buildPrompt regression tests passed.');
 }
 

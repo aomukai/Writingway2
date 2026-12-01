@@ -51,7 +51,7 @@
             for (const entryId of app.contextPanel.compendiumIds) {
                 try {
                     const entry = await db.compendium.get(entryId);
-                    if (entry && !processedCompendium.has(entry.id)) {
+                    if (entry?.projectId === app.currentProject.id && !processedCompendium.has(entry.id)) {
                         processedCompendium.add(entry.id);
                         context.compendiumEntries.push(entry);
                     }
@@ -102,6 +102,7 @@
                             const content = await db.content.get(scene.id);
                             if (fullScene && content) {
                                 context.sceneSummaries.push({
+                                    id: fullScene.id,
                                     title: fullScene.title,
                                     summary: content.text || ''
                                 });
@@ -111,6 +112,7 @@
                         }
                     } else if (mode === 'summary' && scene.summary) {
                         context.sceneSummaries.push({
+                            id: scene.id,
                             title: scene.title,
                             summary: scene.summary
                         });
@@ -140,6 +142,7 @@
                         const content = await db.content.get(sceneId);
                         if (fullScene && content) {
                             context.sceneSummaries.push({
+                                id: fullScene.id,
                                 title: fullScene.title,
                                 summary: content.text || ''
                             });
@@ -149,6 +152,7 @@
                     }
                 } else if (mode === 'summary' && scene.summary) {
                     context.sceneSummaries.push({
+                        id: scene.id,
                         title: scene.title,
                         summary: scene.summary
                     });
@@ -168,6 +172,7 @@
                     // Use summary if available, otherwise skip
                     if (scene.summary) {
                         context.sceneSummaries.push({
+                            id: scene.id,
                             title: scene.title,
                             summary: scene.summary
                         });

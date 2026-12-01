@@ -119,14 +119,6 @@ window.workshopChat = {
                         const sceneContent = await db.content.get(scene.id);
                         const content = sceneContent ? sceneContent.text : '';
 
-                        // Log scene info for debugging Cyrillic/encoding issues
-                        console.log(`📖 Adding scene "${scene.title}" to workshop context:`, {
-                            contentLength: content.length,
-                            wordCount: content.split(/\s+/).length,
-                            hasNonAscii: /[^\x00-\x7F]/.test(content),
-                            firstChars: content.slice(0, 50)
-                        });
-
                         contextParts.push(`[Scene: ${scene.title}]\n${content}`);
                     }
                 }
@@ -567,7 +559,6 @@ window.workshopChat = {
      */
     async generateChatName(app, firstMessage) {
         try {
-            console.log('generateChatName called with message:', firstMessage ? firstMessage.substring(0, 100) : 'EMPTY');
 
             if (!firstMessage || !firstMessage.trim()) {
                 console.warn('generateChatName: Empty message provided, returning default name');
@@ -602,7 +593,6 @@ window.workshopChat = {
                 return 'New Chat';
             }
 
-            console.log('Sending name generation request with prompt:', JSON.stringify(namePrompt));
 
             // Use the Generation module to get the name
             let generatedName = '';

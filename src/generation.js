@@ -4,10 +4,6 @@
 // - streamGeneration(prompt, onToken(token)) => Promise<void>
 (function () {
     function buildPrompt(beat, sceneContext, options = {}) {
-        try {
-            console.debug('[buildPrompt] received prosePrompt:', JSON.stringify(options.prosePrompt));
-            console.debug('[buildPrompt] received systemPrompt:', JSON.stringify(options.systemPrompt));
-        } catch (e) { /* ignore */ }
         const povName = (options.povCharacter && options.povCharacter.trim()) ? options.povCharacter.trim() : 'the protagonist';
         const tenseText = (options.tense === 'present') ? 'present tense' : 'past tense';
         const povText = options.pov || '3rd person limited';
@@ -51,7 +47,7 @@
             for (const ce of options.compendiumEntries) {
                 try {
                     const title = ce.title || ('entry ' + (ce.id || ''));
-                    const body = (ce.body || ce.body || ce.description || '') || ce.body || '';
+                    const body = ce.body || ce.description || '';
                     compendiumText += `\n-- ${title} --\n${body}\n`;
                 } catch (e) { /* ignore */ }
             }
@@ -105,7 +101,7 @@
         return result;
     }
 
-    async function streamGeneration(prompt, onToken, app) {
+    async function streamGeneration(prompt, onToken, app, { signal } = {}) {
         // Get AI settings from app if provided
         const aiMode = app?.aiMode || 'local';
         const aiProvider = app?.aiProvider || 'anthropic';
@@ -138,10 +134,10 @@
 
         if (aiMode === 'api') {
             // API Mode - use configured provider with messages
-            return await streamGenerationAPI(messages || promptStr, onToken, aiProvider, aiApiKey, aiModel, aiEndpoint, temperature, maxTokens, app, useProviderDefaults);
+            return await streamGenerationAPI(messages || promptStr, onToken, aiProvider, aiApiKey, aiModel, aiEndpoint, temperature, maxTokens, app, useProviderDefaults, signal);
         } else {
             // Local Mode - use llama-server with string prompt
-            return await streamGenerationLocal(promptStr, onToken, aiEndpoint, temperature, maxTokens, useProviderDefaults);
+            return await streamGenerationLocal(promptStr, onToken, aiEndpoint, temperature, maxTokens, useProviderDefaults, signal);
         }
     }
 
@@ -162,7 +158,7 @@
         return result;
     }
 
-    async function streamGenerationLocal(prompt, onToken, endpoint, temperature, maxTokens, useProviderDefaults) {
+    async function streamGenerationLocal(prompt, onToken, endpoint, temperature, maxTokens, useProviderDefaults, signal) {
         // Local llama-server completion
         const requestBody = {
             prompt: prompt,
@@ -177,48 +173,16 @@
             requestBody.temperature = temperature || 0.8;
         }
 
-        const response = await fetch(endpoint + '/completion', {
+        const response = await fetch(endpoint.replace(/\/+$/, '') + '/completion', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify(requestBody)
+            body: JSON.stringify(requestBody),
+            signal
         });
-
-        if (!response.ok) {
-            throw new Error(`Server returned ${response.status}`);
-        }
-
-        const reader = response.body.getReader();
-        const decoder = new TextDecoder();
-        let buffer = '';
-
-        while (true) {
-            const { done, value } = await reader.read();
-            if (done) break;
-
-            buffer += decoder.decode(value, { stream: true });
-
-            const lines = buffer.split('\n');
-            buffer = lines.pop();
-
-            for (const line of lines) {
-                if (line.startsWith('data: ')) {
-                    try {
-                        const data = JSON.parse(line.slice(6));
-                        if (data.content) {
-                            onToken(data.content);
-                        }
-                        if (data.stop) {
-                            return;
-                        }
-                    } catch (e) {
-                        // ignore parse errors
-                    }
-                }
-            }
-        }
+        return readResponse(response, 'local', onToken, signal);
     }
 
-    async function streamGenerationAPI(prompt, onToken, provider, apiKey, model, customEndpoint, temperature, maxTokens, app, useProviderDefaults) {
+    async function streamGenerationAPI(prompt, onToken, provider, apiKey, model, customEndpoint, temperature, maxTokens, app, useProviderDefaults, signal) {
         // API Mode - construct request based on provider
         let url, headers, body;
 
@@ -245,7 +209,7 @@
         const modelLower = (model || '').toLowerCase();
         const isThinkingModel = model && (
             // OpenAI o-series (o1, o3, o4, etc.)
-            /\bo[0-9][-_]/.test(model) ||
+            /\bo[0-9](?:[-_]|$)/.test(modelLower) ||
             // Explicit reasoning/thinking indicators
             modelLower.includes('reasoning') ||
             modelLower.includes('think') ||
@@ -258,21 +222,11 @@
 
         const shouldDisableStreaming = userForcedNonStreaming || isThinkingModel;
 
-        if (shouldDisableStreaming) {
-            if (userForcedNonStreaming) {
-                console.log('🔧 Non-streaming mode forced by user setting');
-            }
-            if (isThinkingModel) {
-                console.log('🧠 Thinking model detected:', model, '- will use non-streaming mode');
-            }
-        }
-
         if (provider === 'openrouter') {
             url = 'https://openrouter.ai/api/v1/chat/completions';
             headers = {
                 'Content-Type': 'application/json',
                 'Authorization': `Bearer ${apiKey}`,
-                'HTTP-Referer': window.location.href,
                 'X-Title': 'Writingway'
             };
             body = {
@@ -294,8 +248,9 @@
             };
             body = {
                 model: model || 'claude-3-5-sonnet-20241022',
-                messages: messages,
-                stream: true // Anthropic models all support streaming
+                messages: messages.filter(message => message.role !== 'system'),
+                system: messages.filter(message => message.role === 'system').map(message => message.content).join('\n\n'),
+                stream: !userForcedNonStreaming
             };
             // Only include temperature/max_tokens if not using provider defaults
             if (!useProviderDefaults) {
@@ -324,8 +279,8 @@
         } else if (provider === 'google') {
             // Google AI uses a different API format - extract text from messages
             const text = messages.map(m => m.content).join('\n\n');
-            url = `https://generativelanguage.googleapis.com/v1beta/models/${model || 'gemini-2.5-flash'}:streamGenerateContent?key=${apiKey}`;
-            headers = { 'Content-Type': 'application/json' };
+            url = `https://generativelanguage.googleapis.com/v1beta/models/${model || 'gemini-2.5-flash'}:streamGenerateContent?alt=sse`;
+            headers = { 'Content-Type': 'application/json', 'x-goog-api-key': apiKey };
             body = {
                 contents: [{ parts: [{ text: text }] }]
             };
@@ -367,7 +322,7 @@
             body = {
                 model: model,
                 messages: messages,
-                stream: true
+                stream: !shouldDisableStreaming
             };
             // Only include temperature/max_tokens if not using provider defaults
             if (!useProviderDefaults) {
@@ -383,7 +338,7 @@
             body = {
                 model: model,
                 messages: messages,
-                stream: true
+                stream: !shouldDisableStreaming
             };
             // Only include temperature/max_tokens if not using provider defaults
             if (!useProviderDefaults) {
@@ -392,176 +347,139 @@
             }
         }
 
-        // Debug logging for API requests
-        console.log('🚀 API Request to:', provider);
-        console.log('📨 Messages being sent:', JSON.stringify(messages, null, 2));
-        if (useProviderDefaults) {
-            console.log('⚙️ Using provider defaults (temperature and max_tokens not specified)');
-        } else {
-            console.log('⚙️ Temperature:', temp, 'Max Tokens:', maxTok);
+        if (!url) throw new Error('Configure a generation endpoint in AI Settings');
+        const endpoint = new URL(url);
+        if (!['https:', 'http:'].includes(endpoint.protocol) || endpoint.username || endpoint.password) {
+            throw new Error('Use an HTTP or HTTPS endpoint without credentials in the URL');
         }
-
         const response = await fetch(url, {
-            method: 'POST',
-            headers: headers,
-            body: JSON.stringify(body)
+            method: 'POST', headers, body: JSON.stringify(body), signal, redirect: 'error'
         });
+        return readResponse(response, provider, onToken, signal);
+    }
 
-        if (!response.ok) {
-            const errorText = await response.text();
-            console.error('❌ API Error:', response.status, errorText);
-            throw new Error(`API returned ${response.status}: ${errorText}`);
+    function responseParts(data, provider) {
+        if (provider === 'local') return { text: data.content, done: data.stop === true };
+        if (provider === 'anthropic') {
+            const blocks = data.content || (data.content_block ? [data.content_block] : []);
+            return {
+                text: data.delta?.type === 'text_delta' ? data.delta.text :
+                    blocks.filter(block => block.type === 'text').map(block => block.text).join(''),
+                finishReason: data.stop_reason || data.delta?.stop_reason,
+                done: data.type === 'message_stop'
+            };
+        }
+        if (provider === 'google') {
+            const candidate = data.candidates?.[0];
+            return {
+                text: candidate?.content?.parts?.filter(part => !part.thought).map(part => part.text || '').join(''),
+                finishReason: candidate?.finishReason
+            };
+        }
+        const choice = data.choices?.[0];
+        return { text: choice?.delta?.content ?? choice?.message?.content, finishReason: choice?.finish_reason };
+    }
+
+    async function readResponse(response, provider, onToken, signal) {
+        if (!response.ok) throw new Error(`Generation server returned HTTP ${response.status}`);
+        let hasProse = false;
+        let finishReason = null;
+        let thought = false;
+        let remainder = '';
+
+        function emit(text) {
+            if (!text) return;
+            signal?.throwIfAborted();
+            hasProse ||= !!text.trim();
+            onToken(text);
         }
 
-        // Check if response is actually streaming or if it's a complete response
-        const contentType = response.headers.get('content-type');
-        console.log('📋 Response Content-Type:', contentType);
+        // Some OpenAI-compatible and local models embed thinking tags in text.
+        // Keep partial tags across transport chunks so they cannot leak into prose.
+        function filterText(text) {
+            remainder += text;
+            while (remainder) {
+                const tag = thought ? '</think>' : '<think>';
+                const index = remainder.indexOf(tag);
+                if (index !== -1) {
+                    if (!thought) emit(remainder.slice(0, index));
+                    remainder = remainder.slice(index + tag.length);
+                    thought = !thought;
+                    continue;
+                }
+                let keep = Math.min(remainder.length, tag.length - 1);
+                while (keep && !tag.startsWith(remainder.slice(-keep))) keep--;
+                if (!thought) emit(remainder.slice(0, remainder.length - keep));
+                remainder = keep ? remainder.slice(-keep) : '';
+                break;
+            }
+        }
 
-        // Some thinking models don't support streaming and return complete JSON
-        if (contentType?.includes('application/json') && !contentType?.includes('text/event-stream')) {
-            console.log('📦 Non-streaming response detected (likely thinking model)');
+        function consume(data) {
+            signal?.throwIfAborted();
+            if (data.error || data.type === 'error') throw new Error('Generation server reported an error');
+            const parts = responseParts(data, provider);
+            if (typeof parts.text === 'string') filterText(parts.text);
+            finishReason = parts.finishReason || finishReason;
+            return parts.done;
+        }
+
+        if (response.headers.get('content-type')?.includes('application/json')) {
             const data = await response.json();
-            console.log('📄 Full response data:', JSON.stringify(data, null, 2));
-
-            // Extract content and finish_reason from non-streaming response
-            let content = null;
-            let finishReason = null;
-            if (provider === 'openrouter' || provider === 'openai' || provider === 'nanogpt' || provider === 'lmstudio' || provider === 'custom') {
-                content = data.choices?.[0]?.message?.content;
-                finishReason = data.choices?.[0]?.finish_reason;
-
-                // For thinking models (o1, o3, etc.) that return encrypted reasoning,
-                // check if content is empty but there's a finish_reason
-                if (!content && finishReason) {
-                    console.warn('⚠️ Thinking model returned empty content. This usually means:');
-                    console.warn('   - Max tokens was hit during reasoning phase');
-                    console.warn('   - Model never produced final answer');
-                    console.warn('   - Try increasing max_tokens significantly (10000+) for thinking models');
-                    throw new Error('Thinking model returned empty response. The model likely hit max_tokens during its reasoning phase before generating an answer. Try increasing Max Length to 10000+ tokens in AI Settings.');
-                }
-            } else if (provider === 'anthropic') {
-                content = data.content?.[0]?.text;
-                finishReason = data.stop_reason;
-            } else if (provider === 'google') {
-                content = data.candidates?.[0]?.content?.parts?.[0]?.text;
-                finishReason = data.candidates?.[0]?.finishReason;
+            for (const item of Array.isArray(data) ? data : [data]) consume(item);
+        } else {
+            for await (const event of streamEvents(response.body)) {
+                if (event === '[DONE]' || consume(JSON.parse(event))) break;
             }
-
-            console.log('✅ Extracted content length:', content?.length || 0);
-            console.log('🏁 Finish reason:', finishReason);
-
-            if (content) {
-                // Emit content in chunks to simulate streaming
-                const words = content.split(/(\s+)/);
-                for (const word of words) {
-                    onToken(word);
-                    await new Promise(resolve => setTimeout(resolve, 10)); // Small delay for UI
-                }
-            } else {
-                console.error('❌ No content found in non-streaming response');
-                throw new Error('No content received from API');
-            }
-            return { finishReason };
         }
 
-        const reader = response.body.getReader();
+        if (!thought) emit(remainder);
+        signal?.throwIfAborted();
+        if (!hasProse) throw new Error('The model returned no prose. Check the model or increase Max Length.');
+        return { finishReason };
+    }
+
+    async function* streamEvents(body) {
+        if (!body) throw new Error('Generation response has no body');
+        const reader = body.getReader();
         const decoder = new TextDecoder();
         let buffer = '';
-        let hasReceivedContent = false;
-        let finishReason = null;
-
-        while (true) {
-            const { done, value } = await reader.read();
-            if (done) break;
-
-            buffer += decoder.decode(value, { stream: true });
-            const lines = buffer.split('\n');
-            buffer = lines.pop();
-
-            for (const line of lines) {
-                if (!line.trim()) continue;
-
-                try {
-                    // Handle different streaming formats
-                    let jsonStr = line;
-                    if (line.startsWith('data: ')) jsonStr = line.slice(6);
-                    if (jsonStr === '[DONE]') {
-                        console.log('🏁 Stream finished with [DONE]');
-                        if (!hasReceivedContent) {
-                            console.warn('⚠️ Stream ended without content - possible thinking model without streaming support');
-                        }
-                        return { finishReason };
-                    }
-
-                    const data = JSON.parse(jsonStr);
-
-                    // Debug: Log every chunk to see what we're receiving
-                    if (!hasReceivedContent) {
-                        console.log('🔍 First chunk received:', JSON.stringify(data, null, 2));
-                    }
-
-                    // Extract token based on provider format
-                    let token = null;
-                    if (provider === 'openrouter' || provider === 'openai' || provider === 'nanogpt' || provider === 'lmstudio' || provider === 'custom') {
-                        // Capture finish_reason if present
-                        if (data.choices?.[0]?.finish_reason) {
-                            finishReason = data.choices[0].finish_reason;
-                        }
-
-                        // For thinking models (o1, o3, etc), reasoning is in a separate field
-                        // We want to capture both reasoning and regular content
-                        const delta = data.choices?.[0]?.delta;
-                        if (delta) {
-                            // Try reasoning_content first (for thinking models)
-                            token = delta.reasoning_content || delta.content;
-
-                            if (!hasReceivedContent && delta) {
-                                console.log('🔍 Delta object:', JSON.stringify(delta, null, 2));
+        let event = [];
+        try {
+            while (true) {
+                const { done, value } = await reader.read();
+                buffer += done ? decoder.decode() : decoder.decode(value, { stream: true });
+                const lines = buffer.split(/\r?\n/);
+                buffer = done ? '' : lines.pop();
+                for (const line of lines) {
+                    if (!line) {
+                        if (event.length) yield event.join('\n');
+                        event = [];
+                    } else if (line.startsWith('data:')) {
+                        const data = line.slice(5).trimStart();
+                        // Older local servers can send one JSON payload per line.
+                        if (event.length && (event[0] === '[DONE]' || event[0].endsWith('}'))) {
+                            let complete = event[0] === '[DONE]';
+                            try { JSON.parse(event.join('\n')); complete = true; } catch { /* Partial event */ }
+                            if (complete) {
+                                yield event.join('\n');
+                                event = [];
                             }
                         }
-
-                        // Some models put the complete message in the first chunk
-                        if (!token && data.choices?.[0]?.message?.content) {
-                            token = data.choices[0].message.content;
-                            console.log('📝 Found complete message in chunk');
-                        }
-                    } else if (provider === 'anthropic') {
-                        if (data.type === 'content_block_delta') {
-                            token = data.delta?.text;
-                        } else if (data.type === 'message_delta') {
-                            finishReason = data.delta?.stop_reason;
-                        }
-                    } else if (provider === 'google') {
-                        token = data.candidates?.[0]?.content?.parts?.[0]?.text;
-                        if (data.candidates?.[0]?.finishReason) {
-                            finishReason = data.candidates[0].finishReason;
-                        }
+                        event.push(data);
+                    } else if (/^[{\[]/.test(line.trim())) {
+                        yield line.trim();
                     }
-
-                    if (token) {
-                        hasReceivedContent = true;
-                        onToken(token);
-                    } else if (!hasReceivedContent) {
-                        console.log('⚠️ No token extracted from chunk');
-                    }
-                } catch (e) {
-                    // Ignore parse errors for incomplete chunks
-                    console.debug('Parse error (likely incomplete chunk):', e.message);
+                }
+                if (done) {
+                    if (event.length) yield event.join('\n');
+                    break;
                 }
             }
+        } finally {
+            try { await reader.cancel(); } catch { /* Stream may already be closed or aborted */ }
+            reader.releaseLock();
         }
-
-        if (!hasReceivedContent) {
-            console.error('⚠️ No content received from stream');
-            console.error('This usually happens with thinking models that either:');
-            console.error('1. Do not support streaming at all');
-            console.error('2. Return content in a different field structure');
-            console.error('3. Require stream=false in the API request');
-            throw new Error('No content received from API. This model may not support streaming or may require different parameters.');
-        }
-
-        console.log('🏁 Final finish reason:', finishReason);
-        return { finishReason };
     }
 
     /**
@@ -586,102 +504,138 @@
         }
     }
 
-    /**
-     * Generate prose from beat input
-     * @param {Object} app - Alpine app instance
-     */
-    async function generateFromBeat(app) {
-        if (!app.beatInput || app.aiStatus !== 'ready') return;
+    const active = new WeakMap();
+
+    async function buildBeatPrompt(app, beat, content, preview = false) {
+        const [prose, panel, entries, summaries] = await Promise.all([
+            app.resolveProsePromptInfo(), app.buildContextFromPanel(),
+            app.resolveCompendiumEntriesFromBeat(beat), app.resolveSceneSummariesFromBeat(beat)
+        ]);
+        const compendium = new Map([...panel.compendiumEntries, ...entries].map(entry => [entry.id, entry]));
+        // Explicit full-scene context takes precedence over a mention's summary.
+        const scenes = new Map([...summaries, ...panel.sceneSummaries].map(scene => [scene.id, scene]));
+        return buildPrompt(beat, content, {
+            povCharacter: app.povCharacter, pov: app.pov, tense: app.tense,
+            prosePrompt: prose?.text, systemPrompt: prose?.systemText, preview,
+            compendiumEntries: [...compendium.values()], sceneSummaries: [...scenes.values()]
+        });
+    }
+
+    function clearResult(app) {
+        app.generationResult = null;
+        app.showGeneratedHighlight = false;
+    }
+
+    function cancel(app) {
+        active.get(app.instanceKey || app)?.abort();
+    }
+
+    function leaveScene(app) {
+        cancel(app);
+        if (app.showRewriteModal) window.Editor.discardRewrite(app);
+        clearResult(app);
+        app.generationError = '';
+        app.generationPreview = '';
+    }
+
+    function resultMatches(app, result) {
+        return result && result.sceneId === app.currentScene?.id &&
+            result.projectId === app.currentProject?.id &&
+            app.currentScene.content.startsWith(result.prefix + result.text);
+    }
+
+    async function retry(app) {
+        const result = app.generationResult;
+        if (!resultMatches(app, result)) {
+            alert('The generated passage changed. Edit it directly to keep your revisions safe.');
+            return;
+        }
+        return generateFromBeat(app, result);
+    }
+
+    async function discard(app) {
+        if (app.isGenerating) return;
+        const result = app.generationResult;
+        if (!resultMatches(app, result)) {
+            alert('The generated passage changed. Edit it directly to keep your revisions safe.');
+            return;
+        }
+        app.currentScene.content = result.prefix +
+            app.currentScene.content.slice(result.prefix.length + result.text.length);
+        clearResult(app);
+        return app.saveScene();
+    }
+
+    async function generateFromBeat(app, previous = null) {
+        const beat = previous?.beat || app.beatInput;
+        const scene = app.currentScene;
+        const projectId = app.currentProject?.id;
+        if (!beat?.trim() || !scene || !projectId || app.aiStatus !== 'ready' || app.isGenerating || (!previous && app.generationResult)) return;
+        const original = scene.content || '';
+        const prefix = previous?.prefix ?? original;
+        const suffix = previous ? original.slice(prefix.length + previous.text.length) : '';
+        const controller = new AbortController();
+        const { signal } = controller;
+        const stillHere = () => app.currentScene === scene && app.currentProject?.id === projectId;
+        active.set(app.instanceKey || app, controller);
         app.isGenerating = true;
+        app.generationPreview = '';
+        app.generationError = '';
         try {
-            app.lastBeat = app.beatInput;
-            // Resolve prose prompt text and system prompt (in-memory first, then DB fallback)
-            const proseInfo = await app.resolveProsePromptInfo();
-            const prosePromptText = proseInfo && proseInfo.text ? proseInfo.text : null;
-            const systemPromptText = proseInfo && proseInfo.systemText ? proseInfo.systemText : null;
-            // Get context from context panel
-            const panelContext = await app.buildContextFromPanel();
-            // Resolve compendium entries and scene summaries from beat mentions (@/#)
-            let beatCompEntries = [];
-            let beatSceneSummaries = [];
-            try { beatCompEntries = await app.resolveCompendiumEntriesFromBeat(app.beatInput || ''); } catch (e) { beatCompEntries = []; }
-            try { beatSceneSummaries = await app.resolveSceneSummariesFromBeat(app.beatInput || ''); } catch (e) { beatSceneSummaries = []; }
-            // Merge context: panel context + beat mentions
-            // Use Map to deduplicate by ID
-            const compMap = new Map();
-            panelContext.compendiumEntries.forEach(e => compMap.set(e.id, e));
-            beatCompEntries.forEach(e => compMap.set(e.id, e));
-            const compEntries = Array.from(compMap.values());
-            // Merge scene summaries (deduplicate by title)
-            const sceneMap = new Map();
-            panelContext.sceneSummaries.forEach(s => sceneMap.set(s.title, s));
-            beatSceneSummaries.forEach(s => sceneMap.set(s.title, s));
-            const sceneSummaries = Array.from(sceneMap.values());
-            const genOpts = { povCharacter: app.povCharacter, pov: app.pov, tense: app.tense, prosePrompt: prosePromptText, systemPrompt: systemPromptText, compendiumEntries: compEntries, sceneSummaries: sceneSummaries };
-            let prompt = buildPrompt(app.beatInput, app.currentScene?.content || '', genOpts);
-            // Save prompt to history
+            const prompt = previous?.prompt || await buildBeatPrompt(app, beat, prefix);
+            signal.throwIfAborted();
+            if (!stillHere()) return;
+
+            let text = '';
+            await window.Generation.streamGeneration(prompt, token => {
+                signal.throwIfAborted();
+                if (!stillHere()) {
+                    controller.abort();
+                    signal.throwIfAborted();
+                }
+                text += token;
+                app.generationPreview = text;
+            }, app, { signal });
+            signal.throwIfAborted();
+            if (!stillHere()) return;
+            if (!text.trim()) throw new Error('The model returned no prose.');
+            if (scene.content !== original) throw new Error('The scene changed during generation. Your edits have been kept.');
+
+            scene.content = prefix + text + suffix;
+            app.generationResult = { sceneId: scene.id, projectId, prefix, text, beat, prompt };
+            const result = app.generationResult;
+            app.$nextTick(() => {
+                if (!stillHere() || app.generationResult !== result) return;
+                const editor = document.querySelector('.editor-textarea');
+                editor?.setSelectionRange(prefix.length, prefix.length + text.length);
+            });
+            setTimeout(() => {
+                if (app.generationResult === result) app.showGeneratedHighlight = false;
+            }, 5000);
+            app.showGeneratedHighlight = true;
+            if (!previous && app.beatInput === beat) app.beatInput = '';
+            await app.saveScene();
+            if (!stillHere()) return;
+
             try {
                 await db.promptHistory.add({
                     id: Date.now().toString() + '-' + Math.random().toString(36).slice(2, 9),
-                    projectId: app.currentProject?.id,
-                    sceneId: app.currentScene?.id,
-                    timestamp: new Date(),
-                    beat: app.beatInput,
-                    prompt: typeof prompt === 'object' && prompt.asString ? prompt.asString() : String(prompt)
+                    projectId, sceneId: scene.id, timestamp: new Date(), beat, prompt: prompt.asString()
                 });
-            } catch (e) {
-                console.warn('Failed to save prompt history:', e);
+            } catch (error) {
+                console.warn('Failed to save prompt history:', error);
             }
-            // remember where generated text will start
-            const prevLen = app.currentScene ? (app.currentScene.content ? app.currentScene.content.length : 0) : 0;
-            app.lastGenStart = prevLen;
-            app.lastGenText = '';
-            app.showGenActions = false;
-            // Stream tokens and append into the current scene
-            await streamGeneration(prompt, (token) => {
-                app.currentScene.content += token;
-                app.lastGenText += token;
-            }, app);
-            // Generation complete — expose accept/retry/discard actions
-            app.showGenActions = true;
-            app.showGeneratedHighlight = true;
-            // Select the newly generated text in the textarea
-            app.$nextTick(() => {
-                try {
-                    const ta = document.querySelector('.editor-textarea');
-                    if (ta) {
-                        ta.focus();
-                        // set selection to the generated region
-                        const start = app.lastGenStart || 0;
-                        const end = (app.currentScene && app.currentScene.content) ? app.currentScene.content.length : start;
-                        ta.selectionStart = start;
-                        ta.selectionEnd = end;
-                        // scroll selection into view
-                        const lineHeight = parseInt(window.getComputedStyle(ta).lineHeight) || 20;
-                        ta.scrollTop = Math.max(0, Math.floor(start / 80) * lineHeight);
-                    }
-                } catch (e) { }
-                // Auto-hide highlight after 5 seconds
-                setTimeout(() => {
-                    app.showGeneratedHighlight = false;
-                }, 5000);
-            });
-            // Clear beat input (we keep lastBeat so retry can reuse it)
-            app.beatInput = '';
-            // Auto-save after generation
-            await app.saveScene();
         } catch (error) {
-            console.error('Generation error:', error);
-            alert('Failed to generate text. Make sure llama-server is running.\n\nError: ' + (error && error.message ? error.message : error));
+            if (!signal.aborted && stillHere()) app.generationError = error.message || 'Generation failed';
         } finally {
+            active.delete(app.instanceKey || app);
             app.isGenerating = false;
+            app.generationPreview = '';
         }
     }
 
     window.Generation = {
-        buildPrompt,
-        streamGeneration,
-        loadPromptHistory,
-        generateFromBeat
+        buildPrompt, buildBeatPrompt, streamGeneration, loadPromptHistory, generateFromBeat,
+        clearResult, cancel, leaveScene, retry, discard
     };
 })();

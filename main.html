@@ -6,8 +6,8 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>Writingway 2.0</title>
     <!-- Note: This file should be named main.html and opened via start.bat -->
-    <script src="https://cdn.jsdelivr.net/npm/dexie@3.2.4/dist/dexie.min.js"></script>
-    <script src="https://cdnjs.cloudflare.com/ajax/libs/jszip/3.10.1/jszip.min.js"></script>
+    <script src="src/vendor/dexie.min.js"></script>
+    <script src="src/vendor/jszip.min.js"></script>
     <!-- Phase 1 Refactoring: Database and test helpers extracted -->
     <script defer src="src/db.js"></script>
     <script defer src="src/test-helpers.js"></script>
@@ -22,6 +22,7 @@
     <script defer src="src/prompts.js"></script>
     <script defer src="src/ai.js"></script>
     <script defer src="src/save-utils.js"></script>
+    <script defer src="src/modules/project-data.js"></script>
     <script defer src="src/modules/project-manager.js"></script>
     <script defer src="src/modules/chapter-manager.js"></script>
     <script defer src="src/modules/scene-manager.js"></script>
@@ -77,7 +78,7 @@
         </div>
     </div>
 
-    <div x-data="app" x-init="init()">
+    <div x-data="app">
         <div x-show="showLlamaSetupWizard" x-cloak
             style="position:fixed;inset:0;background:rgba(0,0,0,0.78);display:flex;align-items:center;justify-content:center;z-index:10050;padding:24px;">
             <div
@@ -870,7 +871,7 @@
                                 </button>
 
                                 <button class="btn btn-secondary" @click="generateFromBeat"
-                                    :disabled="!beatInput || isGenerating || aiStatus !== 'ready'"
+                                    :disabled="!beatInput || isGenerating || generationResult || aiStatus !== 'ready'"
                                     title="Generate Text">
                                     ✨
                                 </button>
@@ -880,12 +881,17 @@
                                 <span x-show="aiStatus === 'ready'">✓ AI ready • Will use current scene as
                                     context</span>
                                 <span x-show="aiStatus === 'loading'">⏳ Loading model...</span>
-                                <span x-show="aiStatus === 'error'">⚠️ Model not loaded (using placeholder text for
-                                    now)</span>
+                                <span x-show="aiStatus === 'error'">⚠️ Model not loaded</span>
                             </div>
 
+                            <div x-show="isGenerating" x-cloak>
+                                <button class="btn btn-secondary" @click="cancelGeneration">Stop generation</button>
+                                <p x-show="generationPreview" style="white-space:pre-wrap" x-text="generationPreview"></p>
+                            </div>
+                            <p x-show="generationError" x-cloak role="alert" x-text="generationError"></p>
+
                             <!-- Generation actions (accept/retry/discard) -->
-                            <div x-show="showGenActions" x-cloak style="display:flex;gap:8px;justify-content:flex-end;">
+                            <div x-show="generationResult && !isGenerating" x-cloak style="display:flex;gap:8px;justify-content:flex-end;">
                                 <button class="btn btn-primary" @click="acceptGeneration">Accept</button>
                                 <button class="btn btn-secondary" @click="retryGeneration">Retry</button>
                                 <button class="btn btn-secondary" @click="discardGeneration">Discard</button>
@@ -1297,7 +1303,7 @@
                         <label
                             style="display:block;font-size:13px;font-weight:600;margin-bottom:6px;color:var(--text-primary);">Provider</label>
                         <select x-model="aiProvider"
-                            @change="aiModel = (providerModels[aiProvider] && providerModels[aiProvider].length > 0) ? providerModels[aiProvider].find(m => m.recommended)?.id || providerModels[aiProvider][0].id : ''; modelsFetched = false; if (aiProvider === 'lmstudio') { aiEndpoint = aiEndpoint || 'http://localhost:1234'; fetchProviderModels(); } if (aiProvider === 'nanogpt') { aiEndpoint = aiEndpoint || 'https://nano-gpt.com/api'; }"
+                            @change="aiApiKey = ''; aiEndpoint = ''; aiModel = (providerModels[aiProvider] && providerModels[aiProvider].length > 0) ? providerModels[aiProvider].find(m => m.recommended)?.id || providerModels[aiProvider][0].id : ''; modelsFetched = false; if (aiProvider === 'lmstudio') { aiEndpoint = aiEndpoint || 'http://localhost:1234'; fetchProviderModels(); } if (aiProvider === 'nanogpt') { aiEndpoint = aiEndpoint || 'https://nano-gpt.com/api'; }"
                             style="width:100%;padding:8px;border:1px solid var(--border);background:var(--bg-secondary);color:var(--text-primary);border-radius:6px;">
                             <option value="openrouter">OpenRouter (Multi-model, has free options)</option>
                             <option value="anthropic">Anthropic (Claude)</option>
@@ -1315,6 +1321,7 @@
                             Key</label>
                         <input type="password" x-model="aiApiKey" placeholder="Enter your API key"
                             style="width:100%;padding:8px;border:1px solid var(--border);background:var(--bg-secondary);color:var(--text-primary);border-radius:6px;">
+                        <label><input type="checkbox" x-model="rememberAIKey" @change="saveGenerationParams()"> Remember this API key on this browser</label>
                         <p style="font-size:11px;color:var(--text-secondary);margin:4px 0 0 0;">
                             <template x-if="aiProvider === 'openrouter'">Get a free key at <a
                                     href="https://openrouter.ai/keys" target="_blank"
@@ -1655,6 +1662,7 @@
                     <label style="display:block;font-weight:600;margin-bottom:8px;">GitHub Token</label>
                     <input type="password" x-model="githubToken" placeholder="ghp_xxxxxxxxxxxxxxxxxxxx"
                         style="width:100%;padding:10px;background:var(--input-bg);border:1px solid var(--border);border-radius:6px;color:var(--text-primary);font-family:monospace;font-size:13px;">
+                        <label><input type="checkbox" x-model="rememberGitHubToken"> Remember this GitHub token on this browser</label>
                     <p style="font-size:12px;color:var(--text-secondary);margin-top:8px;">
                         <span x-show="githubUsername" style="color:#4caf50;">✓ Connected as: <strong
                                 x-text="githubUsername"></strong></span>
@@ -2389,7 +2397,7 @@
                         <template x-if="updateAvailable.downloadError">
                             <div style="background:rgba(220,53,69,0.1);border:1px solid rgba(220,53,69,0.3);border-radius:6px;padding:12px;margin-bottom:16px;">
                                 <div style="font-size:13px;color:var(--text-secondary);line-height:1.5;">
-                                    <strong style="color:#dc3545;">Download failed</strong><br>
+                                    <strong style="color:#dc3545;">Update error</strong><br>
                                     <span x-text="updateAvailable.downloadError"></span>
                                 </div>
                             </div>
@@ -2422,6 +2430,12 @@
                     </div>
                     <div class="modal-footer">
                         <button class="btn btn-secondary" @click="showUpdateDialog = false">Maybe Later</button>
+
+                        <template x-if="updateAvailable.updateStaged">
+                            <button class="btn btn-secondary" @click="window.UpdateChecker.clearUpdate($data)">
+                                Clear Download
+                            </button>
+                        </template>
 
                         <!-- Download Button (when updater available and not yet staged/downloading) -->
                         <template x-if="updateAvailable.updaterAvailable && !updateAvailable.updateStaged && !updateAvailable.downloading && !updateAvailable.downloadSuccess">

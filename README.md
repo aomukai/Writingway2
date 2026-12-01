@@ -151,15 +151,11 @@ These appear in the backup provider selector, but are not functional yet:
 
 ## Updates
 
-Writingway compares the latest GitHub commit date on `main` with the local build date in `src/update-checker.js`.
+Writingway checks the latest commit on GitHub's `main` branch. If an update is available, download it from the app and restart with `start.bat` or `start.sh`. The launcher validates the staged archive and can restore the previous app files if installation fails or is interrupted. Project files, backup folders, and models are outside the update's install paths.
 
-If a newer build is available:
+If you are upgrading from the previous Windows launcher, use the new `start.bat` once. The previous launcher skipped replacing itself. If you install into a new folder, bring over your `projects/`, `project-backups/`, `models/`, and `llama/` folders. Keep using the same browser profile and `http://localhost:8000` for your existing browser projects.
 
-- Writingway can download and stage the update
-- You restart Writingway manually
-- The launcher applies the staged update on startup
-
-On Windows and Linux/macOS, the staged update is applied by `start.bat` or `start.sh` on the next launch.
+See [the maintenance changelog](MAINTENANCE-CHANGELOG.md) and [author patch notes](DISCORD-PATCH-NOTES.md).
 
 ## Writingway 1 import
 

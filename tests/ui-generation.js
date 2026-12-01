@@ -1,101 +1,37 @@
-const { chromium } = require('playwright');
-const path = require('path');
+const assert = require('node:assert/strict');
+const { run, openProject } = require('./browser-fixture');
 
-(async () => {
-    const projectRoot = path.resolve(__dirname, '..');
-    const fileUrl = process.env.APP_URL || ('file:///' + path.join(projectRoot, 'main.html').replace(/\\/g, '/'));
+run(async page => {
+    const { first, second } = await openProject(page);
+    const beat = page.locator('.beat-input');
+    const editor = page.locator('.editor-textarea');
+    const generate = page.getByTitle('Generate Text');
+    const stop = page.getByRole('button', { name: 'Stop generation' });
+    await page.evaluate(() => {
+        window.Generation.streamGeneration = async (prompt, emit, app, { signal }) => {
+            emit(' Partial');
+            await new Promise(resolve => signal.addEventListener('abort', resolve, { once: true }));
+            window.testGenerationAborted = signal.aborted;
+            signal.throwIfAborted();
+        };
+    });
 
-    console.log('Opening:', fileUrl);
+    await beat.fill('Continue the scene');
+    await generate.click();
+    await page.getByText('Partial', { exact: true }).waitFor();
+    assert.equal(await editor.inputValue(), 'Manuscript.');
+    await stop.click();
+    await stop.waitFor({ state: 'hidden', timeout: 5000 });
+    assert.equal(await page.evaluate(() => window.testGenerationAborted), true);
+    assert.equal(await beat.inputValue(), 'Continue the scene');
 
-    const browser = await chromium.launch({ headless: true });
-    const context = await browser.newContext();
-    const page = await context.newPage();
-
-    try {
-        await page.goto(fileUrl, { waitUntil: 'load', timeout: 15000 });
-        await page.waitForSelector('.app-container, .welcome-screen', { timeout: 10000 });
-
-        // Ensure there's a scene; seed if necessary
-        let hasScene = await page.$('.scene-item');
-        if (!hasScene) {
-            await page.evaluate(async () => {
-                try {
-                    const proj = { id: Date.now().toString(), name: 'GenTest', created: new Date(), modified: new Date() };
-                    await db.projects.add(proj);
-                    const chap = { id: Date.now().toString() + '-c', projectId: proj.id, title: 'Chapter 1', order: 0, created: new Date(), modified: new Date() };
-                    await db.chapters.add(chap);
-                    const scene = { id: Date.now().toString() + '-s', projectId: proj.id, chapterId: chap.id, title: 'Scene 1', order: 0, created: new Date(), modified: new Date() };
-                    await db.scenes.add(scene);
-                    await db.content.add({ sceneId: scene.id, text: '', wordCount: 0 });
-                    try { localStorage.setItem('writingway:lastProject', proj.id); } catch (e) { }
-                } catch (e) { }
-            });
-            await page.reload({ waitUntil: 'load' });
-            await page.waitForSelector('.scene-item', { timeout: 8000 });
-        }
-
-        // Make app think AI is ready and stub the generation streamer
-        await page.evaluate(() => {
-            const el = document.querySelector('[x-data="app"]');
-            if (el && el.__x && el.__x.$data) {
-                el.__x.$data.aiStatus = 'ready';
-            }
-
-            // Stub streamGeneration to emit a few tokens with a tiny delay
-            window.Generation = window.Generation || {};
-            window.Generation.streamGeneration = async (prompt, onToken) => {
-                const tokens = [' This', ' is', ' generated.'];
-                for (const t of tokens) {
-                    // small pause to simulate streaming
-                    await new Promise(r => setTimeout(r, 30));
-                    try { onToken(t); } catch (e) { }
-                }
-            };
-
-            // Also provide a simple buildPrompt if missing
-            window.Generation.buildPrompt = window.Generation.buildPrompt || function (beat, sceneContent, options) { return 'PROMPT'; };
-        });
-
-        // Select the first scene to load into the editor
-        const firstScene = await page.$('.scene-item');
-        await firstScene.click();
-        await page.waitForTimeout(200);
-
-        // Fill beat input and trigger generation
-        await page.fill('.beat-input', "She opens the door and steps into the rain.");
-        await page.click('.generate-btn');
-
-        // Wait for Accept button to appear which indicates generation completed
-        await page.waitForSelector('text=Accept', { timeout: 5000 });
-
-        // Verify that generated tokens appear in the editor textarea
-        const ta = await page.$('.editor-textarea');
-        const value = await ta.evaluate(el => el.value);
-        if (!value.includes('generated')) {
-            console.error('Generated text not found in editor:', value.slice(0, 200));
-            await browser.close();
-            process.exit(3);
-        }
-
-        // Click Accept and verify actions disappear (wait until hidden)
-        await page.click('text=Accept');
-        try {
-            await page.waitForSelector('text=Accept', { state: 'hidden', timeout: 3000 });
-        } catch (e) {
-            const isVis = await page.isVisible('text=Accept').catch(() => false);
-            if (isVis) {
-                console.error('Accept button still visible after accepting');
-                await browser.close();
-                process.exit(4);
-            }
-        }
-
-        console.log('UI generation test passed: streaming stub appended text and Accept works.');
-        await browser.close();
-        process.exit(0);
-    } catch (err) {
-        console.error('UI generation test failed:', err && err.message ? err.message : err);
-        await browser.close();
-        process.exit(1);
-    }
-})();
+    await generate.click();
+    await stop.waitFor();
+    await page.locator('.scene-item').filter({ hasText: 'Second scene' }).click();
+    await stop.waitFor({ state: 'hidden', timeout: 5000 });
+    assert.equal(await editor.inputValue(), '');
+    assert.deepEqual(await page.evaluate(async ({ first, second }) => [
+        (await db.content.get(first.id)).text, (await db.content.get(second.id)).text
+    ], { first, second }), ['Manuscript.', '']);
+    console.log('Generation preview, cancellation and scene switch passed.');
+});

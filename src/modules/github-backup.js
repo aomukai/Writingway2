@@ -7,6 +7,8 @@
     const LOCAL_BACKUP_LIST_ENDPOINT = '/api/list-backups';
     const LOCAL_BACKUP_GET_ENDPOINT = '/api/get-backup';
     let backupIntervalId = null;
+    const gistKey = projectId => `writingway:backupGist:${projectId}`;
+    const backupFilename = 'writingway-backup.json';
 
     function providerLabel(provider) {
         switch (provider) {
@@ -20,26 +22,6 @@
 
     function providerAvailable(provider) {
         return provider === 'github' || provider === 'local';
-    }
-
-    async function listByProject(tableName, projectId, sortField) {
-        try {
-            if (!db[tableName]) return [];
-            if (sortField) return await db[tableName].where('projectId').equals(projectId).sortBy(sortField);
-            return await db[tableName].where('projectId').equals(projectId).toArray();
-        } catch (e) {
-            console.warn(`Failed to load ${tableName} for backup:`, e);
-            return [];
-        }
-    }
-
-    async function getSceneContent(sceneId) {
-        let content = null;
-        try { content = await db.content.get(sceneId); } catch (e) { content = null; }
-        if (!content) {
-            try { content = await db.content.where('sceneId').equals(sceneId).first(); } catch (e) { content = null; }
-        }
-        return content ? (content.text || '') : '';
     }
 
     const BackupManager = {
@@ -93,49 +75,19 @@
 
         async exportProjectData(app) {
             if (!app.currentProject) return null;
+            return window.ProjectData.snapshot(app.currentProject.id);
+        },
 
-            if (window.FileSystemSave && typeof window.FileSystemSave.buildProjectSnapshot === 'function') {
-                return await window.FileSystemSave.buildProjectSnapshot(app);
-            }
-
-            try {
-                const projectId = app.currentProject.id;
-                const project = await db.projects.get(projectId);
-                if (!project) return null;
-
-                const chapters = await listByProject('chapters', projectId, 'order');
-                const scenes = await listByProject('scenes', projectId, 'order');
-                const compendium = await listByProject('compendium', projectId);
-                const prompts = await listByProject('prompts', projectId);
-                const codex = await listByProject('codex', projectId);
-                const promptHistory = await listByProject('promptHistory', projectId);
-                const workshopSessions = await listByProject('workshopSessions', projectId, 'updatedAt');
-                const sceneContents = {};
-
-                for (const scene of scenes) {
-                    sceneContents[scene.id] = await getSceneContent(scene.id);
-                }
-
-                return {
-                    version: '2.1-backup',
-                    exportedAt: new Date().toISOString(),
-                    project,
-                    chapters,
-                    scenes,
-                    sceneContents,
-                    compendium,
-                    prompts,
-                    codex,
-                    promptHistory,
-                    workshopSessions
-                };
-            } catch (e) {
-                console.error('Error exporting project data:', e);
-                return null;
-            }
+        selectProject(app, projectId) {
+            app.currentProjectGistId = localStorage.getItem(gistKey(projectId)) || app.legacyBackupGistId || '';
+            app.showRestoreModal = false;
+            app.backupList = [];
         },
 
         async backupNow(app) {
+            if (window.TabSync && !window.TabSync.isPrimaryTab()) {
+                return { success: false, error: 'This tab is read-only' };
+            }
             switch (app.backupProvider) {
                 case 'github':
                     return await this.backupToGist(app);
@@ -182,21 +134,23 @@
                 return { success: false, error: 'No GitHub token or project selected' };
             }
 
+            const projectId = app.currentProject.id;
+            const token = app.githubToken;
             try {
                 const projectData = await this.exportProjectData(app);
                 if (!projectData) {
                     return { success: false, error: 'No project data' };
                 }
 
-                const filename = `${app.currentProject.name.replace(/[^a-z0-9]/gi, '_')}_backup.json`;
-                const description = `Writingway Auto-Backup: ${app.currentProject.name}`;
-                const gistId = app.currentProjectGistId;
+                const filename = backupFilename;
+                const description = `Writingway Auto-Backup: ${projectData.project.name}`;
+                const gistId = localStorage.getItem(gistKey(projectId));
 
-                if (gistId) {
+                if (gistId && /^[a-f0-9]+$/i.test(gistId)) {
                     const response = await fetch(`https://api.github.com/gists/${gistId}`, {
                         method: 'PATCH',
                         headers: {
-                            'Authorization': `token ${app.githubToken}`,
+                            'Authorization': `token ${token}`,
                             'Accept': 'application/vnd.github.v3+json',
                             'Content-Type': 'application/json'
                         },
@@ -220,12 +174,13 @@
                             provider: 'github'
                         };
                     }
+                    if (response.status !== 404) return { success: false, error: `HTTP ${response.status}` };
                 }
 
                 const response = await fetch('https://api.github.com/gists', {
                     method: 'POST',
                     headers: {
-                        'Authorization': `token ${app.githubToken}`,
+                        'Authorization': `token ${token}`,
                         'Accept': 'application/vnd.github.v3+json',
                         'Content-Type': 'application/json'
                     },
@@ -242,6 +197,8 @@
 
                 if (response.ok) {
                     const data = await response.json();
+                    localStorage.setItem(gistKey(projectId), data.id);
+                    if (app.currentProject?.id === projectId) app.currentProjectGistId = data.id;
                     return {
                         success: true,
                         gistId: data.id,
@@ -258,48 +215,52 @@
         },
 
         async listGitHubBackups(app) {
-            if (!app.githubToken || !app.currentProjectGistId) {
+            const ids = [...new Set([app.currentProjectGistId, app.legacyBackupGistId])]
+                .filter(id => /^[a-f0-9]+$/i.test(id));
+            if (!app.githubToken || ids.length === 0) {
                 return { success: false, error: 'No GitHub token or gist ID' };
             }
 
-            try {
-                const response = await fetch(`https://api.github.com/gists/${app.currentProjectGistId}`, {
+            const requests = await Promise.allSettled(ids.map(async id => {
+                const response = await fetch(`https://api.github.com/gists/${id}`, {
+                    redirect: 'error',
                     headers: {
                         'Authorization': `token ${app.githubToken}`,
                         'Accept': 'application/vnd.github.v3+json'
                     }
                 });
-
-                if (!response.ok) {
-                    return { success: false, error: `HTTP ${response.status}` };
-                }
-
+                if (!response.ok) throw new Error(`GitHub returned HTTP ${response.status}`);
                 const gist = await response.json();
-                const versions = gist.history || [];
-
-                return {
-                    success: true,
-                    backups: versions.map(v => ({
-                        id: v.version,
-                        version: v.version,
-                        timestamp: v.committed_at,
-                        ref: v.url,
-                        user: v.user ? v.user.login : 'unknown',
-                        provider: 'github'
-                    }))
-                };
-            } catch (e) {
-                return { success: false, error: e.message };
-            }
+                return (gist.history || []).map(version => ({
+                    id: `${id}:${version.version}`,
+                    version: version.version,
+                    timestamp: version.committed_at,
+                    ref: version.url,
+                    user: version.user?.login || 'unknown',
+                    provider: 'github'
+                }));
+            }));
+            const successes = requests.filter(request => request.status === 'fulfilled');
+            if (!successes.length) return { success: false, error: requests[0].reason.message };
+            return {
+                success: true,
+                backups: successes.flatMap(request => request.value)
+                    .sort((left, right) => Date.parse(right.timestamp) - Date.parse(left.timestamp))
+            };
         },
 
         async restoreFromGitHubBackup(app, versionUrl) {
-            if (!app.githubToken) {
-                return { success: false, error: 'No GitHub token' };
-            }
+            if (!app.githubToken) return { success: false, error: 'No GitHub token' };
 
+            const projectId = app.currentProject?.id;
             try {
-                const response = await fetch(versionUrl, {
+                const url = new URL(versionUrl);
+                if (url.origin !== 'https://api.github.com' || url.username || url.password ||
+                    !/^\/gists\/[a-f0-9]+\/[a-f0-9]+$/i.test(url.pathname)) {
+                    throw new Error('Invalid GitHub backup version URL');
+                }
+                const response = await fetch(url, {
+                    redirect: 'error',
                     headers: {
                         'Authorization': `token ${app.githubToken}`,
                         'Accept': 'application/vnd.github.v3+json'
@@ -311,13 +272,15 @@
                 }
 
                 const gistVersion = await response.json();
-                const firstFile = Object.values(gistVersion.files || {})[0];
-                if (!firstFile) {
-                    return { success: false, error: 'No backup data found' };
-                }
-
-                const backupData = JSON.parse(firstFile.content);
-                await this.restoreProjectData(app, backupData);
+                const versions = Object.values(gistVersion.files || {}).flatMap(file => {
+                    try {
+                        const payload = JSON.parse(file.content);
+                        return payload?.project?.id === projectId ? [payload] : [];
+                    } catch { return []; }
+                }).sort((left, right) => Date.parse(right.exportedAt) - Date.parse(left.exportedAt));
+                const backupData = versions[0];
+                if (!backupData) throw new Error('No complete backup for this project was found in that version');
+                await this.restoreProjectData(app, backupData, projectId);
                 return { success: true, provider: 'github' };
             } catch (e) {
                 return { success: false, error: e.message };
@@ -395,9 +358,10 @@
                 return { success: false, error: 'No project selected' };
             }
 
+            const projectId = app.currentProject.id;
             try {
                 const query = new URLSearchParams({
-                    projectId: String(app.currentProject.id),
+                    projectId: String(projectId),
                     backupId: String(backupId)
                 });
                 const response = await fetch(`${LOCAL_BACKUP_GET_ENDPOINT}?${query.toString()}`);
@@ -406,76 +370,25 @@
                     return { success: false, error: backupData.error || `HTTP ${response.status}` };
                 }
 
-                await this.restoreProjectData(app, backupData.backup);
+                await this.restoreProjectData(app, backupData.backup, projectId);
                 return { success: true, provider: 'local' };
             } catch (e) {
                 return { success: false, error: e.message };
             }
         },
 
-        async restoreProjectData(app, backupData) {
-            const projectId = backupData?.project?.id;
-            if (!projectId) {
-                throw new Error('Backup payload is missing project data');
+        async restoreProjectData(app, backupData, projectId) {
+            if (app.currentProject?.id !== projectId) throw new Error('The active project changed');
+            if (window.TabSync && !window.TabSync.isPrimaryTab()) throw new Error('This tab is read-only');
+            window.Generation.leaveScene(app);
+            if (!await window.Save.flush(app)) throw new Error('Save your scene before restoring');
+            if (app.currentProject?.id !== projectId) throw new Error('The active project changed');
+            clearTimeout(app.saveTimeout);
+            app.saveTimeout = null;
+            await window.ProjectData.restore(projectId, backupData);
+            if (app.currentProject?.id === projectId) {
+                await window.ProjectManager.selectProject(app, projectId, { restored: true });
             }
-
-            await db.projects.put(backupData.project);
-
-            await db.chapters.where('projectId').equals(projectId).delete();
-            for (const chapter of backupData.chapters || []) {
-                await db.chapters.put(chapter);
-            }
-
-            await db.scenes.where('projectId').equals(projectId).delete();
-            for (const scene of backupData.scenes || []) {
-                await db.scenes.put(scene);
-            }
-
-            const sceneIds = Object.keys(backupData.sceneContents || {});
-            for (const sceneId of sceneIds) {
-                try { await db.content.delete(sceneId); } catch (e) { /* ignore */ }
-            }
-            for (const [sceneId, text] of Object.entries(backupData.sceneContents || {})) {
-                const wordCount = text ? text.trim().split(/\s+/).filter(w => w.length > 0).length : 0;
-                await db.content.put({ sceneId, text, wordCount });
-            }
-
-            if (db.compendium) {
-                await db.compendium.where('projectId').equals(projectId).delete();
-                for (const entry of backupData.compendium || []) {
-                    await db.compendium.put(entry);
-                }
-            }
-
-            if (db.prompts) {
-                await db.prompts.where('projectId').equals(projectId).delete();
-                for (const prompt of backupData.prompts || []) {
-                    await db.prompts.put(prompt);
-                }
-            }
-
-            if (db.codex) {
-                await db.codex.where('projectId').equals(projectId).delete();
-                for (const entry of backupData.codex || []) {
-                    await db.codex.put(entry);
-                }
-            }
-
-            if (db.promptHistory) {
-                await db.promptHistory.where('projectId').equals(projectId).delete();
-                for (const entry of backupData.promptHistory || []) {
-                    await db.promptHistory.put(entry);
-                }
-            }
-
-            if (db.workshopSessions) {
-                await db.workshopSessions.where('projectId').equals(projectId).delete();
-                for (const session of backupData.workshopSessions || []) {
-                    await db.workshopSessions.put(session);
-                }
-            }
-
-            await app.selectProject(projectId);
         },
 
         startAutoBackup(app) {
@@ -488,9 +401,6 @@
                 if (result.success) {
                     app.lastBackupTime = new Date();
                     app.backupStatus = `${providerLabel(app.backupProvider)} backup complete`;
-                    if (result.gistId) {
-                        app.currentProjectGistId = result.gistId;
-                    }
                     this.saveBackupSettings(app);
                     console.log(`✓ Auto-backup successful (${app.backupProvider})`);
                 } else {
@@ -512,8 +422,8 @@
                 const settings = {
                     provider: app.backupProvider,
                     enabled: app.backupEnabled,
-                    token: app.githubToken,
-                    gistId: app.currentProjectGistId,
+                    token: app.rememberGitHubToken ? app.githubToken : undefined,
+                    gistId: app.legacyBackupGistId,
                     username: app.githubUsername,
                     lastBackupTime: app.lastBackupTime
                 };
@@ -532,7 +442,8 @@
                 app.backupProvider = settings.provider || 'github';
                 app.backupEnabled = settings.enabled || false;
                 app.githubToken = settings.token || '';
-                app.currentProjectGistId = settings.gistId || '';
+                app.rememberGitHubToken = !!settings.token;
+                app.legacyBackupGistId = settings.gistId || '';
                 app.githubUsername = settings.username || '';
                 app.lastBackupTime = settings.lastBackupTime || null;
 

@@ -231,7 +231,7 @@
                 const insert = `@[${item.title}] `;
                 app.beatInput = before + insert + after;
                 // Store mapping of title to ID for later resolution
-                app.beatCompendiumMap[item.title] = item.id;
+                app.beatCompendiumMap = { ...app.beatCompendiumMap, [item.title]: item.id };
                 // remember inserted compendium id for this scene (avoid duplicates)
                 if (!app.quickInsertedCompendium.includes(item.id)) app.quickInsertedCompendium.push(item.id);
                 // hide suggestions
@@ -284,7 +284,7 @@
                 const insert = `#[${scene.title}] `;
                 app.beatInput = before + insert + after;
                 // Store mapping of title to ID for later resolution
-                app.beatSceneMap[scene.title] = scene.id;
+                app.beatSceneMap = { ...app.beatSceneMap, [scene.title]: scene.id };
                 // remember inserted scene id for this beat (avoid duplicates)
                 if (!app.quickInsertedScenes.includes(scene.id)) app.quickInsertedScenes.push(scene.id);
                 // hide suggestions
@@ -304,91 +304,37 @@
          * @returns {Promise<Array>} Array of compendium entries
          */
         async resolveCompendiumEntriesFromBeat(app, beatText) {
-            try {
-                const ids = new Set();
-
-                // First, add all entries marked as "always in context" for the current project
-                if (app.currentProject && app.currentProject.id) {
-                    try {
-                        const alwaysInContext = await db.compendium
-                            .where('projectId')
-                            .equals(app.currentProject.id)
-                            .filter(e => e.alwaysInContext === true)
-                            .toArray();
-                        for (const entry of alwaysInContext) {
-                            ids.add(entry.id);
-                        }
-                    } catch (e) {
-                        console.warn('Failed to fetch alwaysInContext entries:', e);
-                    }
-                }
-
-                // Parse @[Title] mentions and look up IDs from our mapping
-                if (beatText) {
-                    const reMention = /@\[([^\]]+)\]/g;
-                    let m;
-                    while ((m = reMention.exec(beatText)) !== null) {
-                        const title = m[1];
-                        if (app.beatCompendiumMap[title]) {
-                            ids.add(app.beatCompendiumMap[title]);
-                        }
-                    }
-
-                    // Also support legacy formats for backward compatibility
-                    const reLegacy = /\[\[comp:([^\]]+)\]\]/g;
-                    while ((m = reLegacy.exec(beatText)) !== null) {
-                        if (m[1]) ids.add(m[1]);
-                    }
-                }
-
-                const out = [];
-                for (const id of ids) {
-                    try {
-                        const row = await db.compendium.get(id);
-                        if (row) out.push(row);
-                    } catch (e) { /* ignore */ }
-                }
-                return out;
-            } catch (e) { return []; }
+            const projectId = app.currentProject?.id;
+            if (!projectId) return [];
+            const entries = await db.compendium.where('projectId').equals(projectId).toArray();
+            const ids = resolveMentionIds(entries, beatText, /@\[([^\]]+)\]/g, app.beatCompendiumMap);
+            for (const [, id] of (beatText || '').matchAll(/\[\[comp:([^\]]+)\]\]/g)) ids.add(id);
+            return entries.filter(entry => entry.alwaysInContext === true || ids.has(entry.id));
         },
 
-        /**
-         * Parse beatInput for #[Title] mentions and return resolved scene summaries
-         * @param {Object} app - Alpine app instance
-         * @param {string} beatText - Beat text to parse
-         * @returns {Promise<Array>} Array of scene summary objects
-         */
         async resolveSceneSummariesFromBeat(app, beatText) {
-            try {
-                if (!beatText) return [];
-                const ids = new Set();
-
-                // Parse #[Title] mentions and look up IDs from our mapping
-                const reMention = /#\[([^\]]+)\]/g;
-                let m;
-                while ((m = reMention.exec(beatText)) !== null) {
-                    const title = m[1];
-                    if (app.beatSceneMap[title]) {
-                        ids.add(app.beatSceneMap[title]);
-                    }
-                }
-
-                const out = [];
-                for (const id of ids) {
-                    try {
-                        const scene = await db.scenes.get(id);
-                        if (scene && scene.summary) {
-                            out.push({
-                                title: scene.title,
-                                summary: scene.summary
-                            });
-                        }
-                    } catch (e) { /* ignore */ }
-                }
-                return out;
-            } catch (e) { return []; }
+            const projectId = app.currentProject?.id;
+            if (!projectId || !beatText) return [];
+            const scenes = await db.scenes.where('projectId').equals(projectId).toArray();
+            const ids = resolveMentionIds(scenes, beatText, /#\[([^\]]+)\]/g, app.beatSceneMap);
+            return scenes.filter(scene => ids.has(scene.id) && scene.summary)
+                .map(({ id, title, summary }) => ({ id, title, summary }));
         }
     };
+
+    function resolveMentionIds(rows, beat, pattern, mapping = {}) {
+        const ids = new Set();
+        for (const [, title] of (beat || '').matchAll(pattern)) {
+            const mappedId = Object.hasOwn(mapping, title) ? mapping[title] : null;
+            if (mappedId && rows.some(row => row.id === mappedId)) {
+                ids.add(mappedId);
+                continue;
+            }
+            const matches = rows.filter(row => row.title === title);
+            if (matches.length === 1) ids.add(matches[0].id);
+        }
+        return ids;
+    }
 
     // Export to window
     window.BeatMentions = BeatMentions;

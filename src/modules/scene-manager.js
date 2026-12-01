@@ -83,16 +83,16 @@
          * @param {string} sceneId - ID of scene to load
          */
         async loadScene(app, sceneId) {
-            const scene = await db.scenes.get(sceneId);
-            // Load content for the scene, using a primary-key get() first and a
-            // fallback where('sceneId') lookup for robustness across DB variants.
-            let content = null;
-            try {
-                content = await db.content.get(sceneId);
-            } catch (e) { content = null; }
-            if (!content) {
-                try { content = await db.content.where('sceneId').equals(sceneId).first(); } catch (e) { content = null; }
+            window.Generation.cancel(app);
+            if (sceneId === app.currentScene?.id && (app.isSaving || app.saveTimeout)) {
+                await window.Save.flush(app);
+                return;
             }
+            const [scene, content] = await db.transaction('r', db.scenes, db.content, () =>
+                Promise.all([db.scenes.get(sceneId), db.content.get(sceneId)]));
+            if (!scene || scene.projectId !== app.currentProject?.id || !await window.Save.flush(app)) return;
+            if (scene.projectId !== app.currentProject?.id) return;
+            window.Generation.leaveScene(app);
 
             // Clean any RTL/LTR override characters from content
             let cleanContent = content ? content.text : '';
@@ -105,9 +105,11 @@
                 ...scene,
                 content: cleanContent,
                 // Track when this version was loaded for conflict detection
-                loadedUpdatedAt: scene.updatedAt || Date.now(),
-                contentLoadedUpdatedAt: content?.updatedAt || Date.now()
+                loadedUpdatedAt: scene.updatedAt || 0,
+                contentLoadedUpdatedAt: content?.updatedAt || 0
             };
+
+            app.saveStatus = 'Saved';
 
             // Load scene-specific generation options into UI state
             app.povCharacter = scene.povCharacter || '';

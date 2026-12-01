@@ -7,9 +7,10 @@
         "playwright": "^1.40.0"
     },
     "scripts": {
-        "smoke": "node tests/smoke.js",
-        "unit": "node tests/gen-buildPrompt.js",
-        "ui": "node tests/ui-generation.js && node tests/ui-generation-retry.js && node tests/ui-move-scene.js && node tests/ui-sidebar.js",
-        "test": "npm run smoke && npm run unit && npm run ui"
+        "smoke": "node tests/run-browser.js smoke",
+        "unit": "node tests/gen-buildPrompt.js && node --test tests/unit-stream.js",
+        "ui": "node tests/run-browser.js ui",
+        "test:server": "python3 -m unittest discover -s tests -p 'test_*.py'",
+        "test": "npm run unit && npm run test:server && node tests/run-browser.js"
     }
 }

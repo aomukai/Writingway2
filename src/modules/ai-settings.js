@@ -153,7 +153,7 @@
                 const settings = {
                     mode: app.aiMode,
                     provider: app.aiProvider,
-                    apiKey: app.aiApiKey,
+                    apiKey: app.rememberAIKey ? app.aiApiKey : undefined,
                     model: app.aiModel,
                     endpoint: app.aiEndpoint || (app.aiMode === 'local' ? 'http://localhost:8080' : ''),
                     temperature: app.temperature,
@@ -178,18 +178,7 @@
                 }
 
                 // Save settings to localStorage
-                const settings = {
-                    mode: app.aiMode,
-                    provider: app.aiProvider,
-                    apiKey: app.aiApiKey,
-                    model: app.aiModel,
-                    endpoint: app.aiEndpoint || (app.aiMode === 'local' ? 'http://localhost:8080' : ''),
-                    temperature: app.temperature,
-                    maxTokens: app.maxTokens,
-                    useProviderDefaults: app.useProviderDefaults || false,
-                    forceNonStreaming: app.forceNonStreaming || false
-                };
-                localStorage.setItem('writingway:aiSettings', JSON.stringify(settings));
+                this.saveGenerationParams(app);
 
                 // Test connection
                 app.showModelLoading = true;
@@ -340,6 +329,7 @@
                     app.aiMode = settings.mode || 'api';
                     app.aiProvider = settings.provider || 'anthropic';
                     app.aiApiKey = settings.apiKey || '';
+                    app.rememberAIKey = !!settings.apiKey;
                     const savedModel = settings.model || '';
                     app.aiEndpoint = settings.endpoint || '';
                     app.temperature = settings.temperature || 0.8;

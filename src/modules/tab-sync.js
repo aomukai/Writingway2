@@ -67,8 +67,9 @@
         // Periodically check for dead tabs
         setInterval(checkForDeadTabs, 3000);
 
-        // Listen for beforeunload to announce tab closing
-        window.addEventListener('beforeunload', () => {
+        // Announce when the page actually closes
+        window.addEventListener('pagehide', event => {
+            if (event.persisted) return;
             broadcast(MSG_TYPES.TAB_CLOSED, { tabId: TAB_ID });
             stopHeartbeat();
         });
@@ -165,70 +166,23 @@
                 break;
 
             case MSG_TYPES.SCENE_SAVED:
-                console.log('🔍 SCENE_SAVED handler:', {
-                    incomingSceneId: data.id,
-                    currentSceneId: app.currentScene?.id,
-                    match: app.currentScene?.id === data.id
-                });
-
-                // Reload scene if it's currently open in another tab
-                if (app.currentScene?.id === data.id) {
-                    const updatedScene = await db.scenes.get(data.id);
-                    // Only show conflict if the DB version is newer than what we loaded
-                    const loadedTimestamp = app.currentScene.loadedUpdatedAt || 0;
-
-                    console.log('🔍 Timestamp check:', {
-                        dbUpdatedAt: updatedScene?.updatedAt,
-                        loadedUpdatedAt: loadedTimestamp,
-                        willShowConflict: updatedScene?.updatedAt > loadedTimestamp
-                    });
-
-                    if (updatedScene && updatedScene.updatedAt && updatedScene.updatedAt > loadedTimestamp) {
-                        // Check if user has unsaved changes - if so, don't interrupt them
-                        const hasUnsavedChanges = app.currentScene.content !== updatedScene.content;
-
-                        console.log('🔍 Content check:', {
-                            hasUnsavedChanges,
-                            currentLength: app.currentScene.content?.length,
-                            dbLength: updatedScene.content?.length
-                        });
-
-                        if (hasUnsavedChanges) {
-                            console.log('⏭️ User has unsaved changes, silently updating loadedUpdatedAt without showing dialog');
-                            // Silently acknowledge the change so we don't get repeated notifications
-                            if (app.currentScene) {
-                                app.currentScene.loadedUpdatedAt = updatedScene.updatedAt;
-                            }
-                        } else {
-                            // Scene was modified in another tab and user has no unsaved changes
-                            console.warn('⚠️ Showing conflict dialog');
-                            const shouldReload = confirm(
-                                `This scene was modified in another tab.\n\n` +
-                                `Click OK to reload the latest version, or Cancel to keep your current changes.`
-                            );
-                            if (shouldReload) {
-                                await app.loadScene?.(data.id);
-                            } else {
-                                // User chose to keep their version - update timestamp to prevent repeated conflicts
-                                console.log('✅ User cancelled, updating loadedUpdatedAt to', updatedScene.updatedAt);
-                                if (app.currentScene) {
-                                    app.currentScene.loadedUpdatedAt = updatedScene.updatedAt;
-                                }
-                            }
-                        }
+                if (app.currentScene?.id === data.id && data.updatedAt > (app.currentScene.loadedUpdatedAt || 0)) {
+                    if (app.isSaving || app.saveTimeout || ['Unsaved', 'Save failed', 'Save conflict'].includes(app.saveStatus)) {
+                        app.saveStatus = 'Save conflict';
+                    } else {
+                        await app.loadScene?.(data.id);
                     }
                 } else if (app.currentProject?.id === data.projectId) {
-                    // Refresh scene list if viewing same project but different scene
                     await app.loadChapters?.();
                 }
-                break; case MSG_TYPES.PROJECT_DELETED:
+                break;
+
+            case MSG_TYPES.PROJECT_DELETED:
                 if (app.currentProject?.id === data.id) {
                     alert('This project was deleted in another tab.');
-                    app.currentProject = null;
-                    await app.loadProjects?.();
-                } else {
-                    await app.loadProjects?.();
+                    await window.ProjectManager.closeProject(app);
                 }
+                await app.loadProjects?.();
                 break;
 
             case MSG_TYPES.CHAPTER_DELETED:
@@ -240,6 +194,9 @@
             case MSG_TYPES.SCENE_DELETED:
                 if (app.currentScene?.id === data.id) {
                     alert('This scene was deleted in another tab.');
+                    window.Generation.leaveScene(app);
+                    clearTimeout(app.saveTimeout);
+                    app.saveTimeout = null;
                     app.currentScene = null;
                     await app.loadChapters?.();
                 } else if (app.currentProject?.id === data.projectId) {

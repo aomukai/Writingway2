@@ -94,6 +94,7 @@ function createAppState() {
         showMarkdownPreview: false,
 
         // ========== App Initialization State ==========
+        instanceKey: Object.freeze({}),
         appReady: false,
         initProgress: 0,
         runtimeInfo: {
@@ -128,11 +129,10 @@ function createAppState() {
         filesystemSaveTimeout: null,
 
         // ========== Generation Acceptance Flow ==========
-        lastGenStart: null,
-        lastGenText: '',
-        showGenActions: false,
+        generationResult: null,
+        generationPreview: '',
+        generationError: '',
         showGeneratedHighlight: false,
-        lastBeat: '',
 
         // ========== Quick Search for Compendium Mentions (@) ==========
         showQuickSearch: false,
@@ -159,6 +159,7 @@ function createAppState() {
         showSummaryPanel: false,
         summaryText: '',
         summaryTargetSceneId: null,
+        summaryDraftSource: null,
         summaryTargetChapterId: null,
         selectedSummaryPromptId: null,
         showSummaryPromptList: false,
@@ -220,6 +221,7 @@ function createAppState() {
         aiMode: 'api', // 'local' or 'api'
         aiProvider: 'anthropic', // 'anthropic', 'openrouter', 'openai', 'google'
         aiApiKey: '',
+        rememberAIKey: false,
         aiModel: '', // For API: model name, For local: filename from models folder
         aiEndpoint: '', // Custom endpoint URL
         availableLocalModels: [],
@@ -236,6 +238,8 @@ function createAppState() {
             { id: 'gdrive', name: 'Google Drive', available: false }
         ],
         githubToken: '',
+        rememberGitHubToken: false,
+        legacyBackupGistId: '',
         githubUsername: '',
         backupEnabled: false,
         lastBackupTime: null,
@@ -285,6 +289,8 @@ function createAppState() {
         showRewriteBtn: false,
         selectedTextForRewrite: '',
         rewriteSelectionRange: null,
+        rewriteScene: null,
+        rewriteSourceContent: null,
         rewriteTextareaStart: null,
         rewriteTextareaEnd: null,
         showRewriteModal: false,
