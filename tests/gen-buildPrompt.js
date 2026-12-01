@@ -1,54 +1,88 @@
-const { chromium } = require('playwright');
-const path = require('path');
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+const vm = require('node:vm');
 
-(async () => {
-    const projectRoot = path.resolve(__dirname, '..');
-    const fileUrl = process.env.APP_URL || ('file:///' + path.join(projectRoot, 'main.html').replace(/\\/g, '/'));
+const sandbox = { window: {}, console: { debug() {}, warn: console.warn } };
+vm.createContext(sandbox);
+for (const file of ['src/generation.js', 'src/modules/beat-mentions.js', 'src/modules/context-panel.js']) {
+    vm.runInContext(fs.readFileSync(path.join(__dirname, '..', file), 'utf8'), sandbox, { filename: file });
+}
+const { buildPrompt } = sandbox.window.Generation;
 
-    console.log('Opening:', fileUrl);
-
-    const browser = await chromium.launch({ headless: true });
-    const context = await browser.newContext();
-    const page = await context.newPage();
-
-    try {
-        await page.goto(fileUrl, { waitUntil: 'load', timeout: 15000 });
-
-        // Wait for Generation to be available
-        await page.waitForFunction(() => window.Generation && typeof window.Generation.buildPrompt === 'function', { timeout: 5000 });
-
-        const beat = "She grabs her coat and steps into the rain.";
-        const sceneContext = "Alice sat by the window, watching the streetlights.";
-        const options = { povCharacter: 'Alice', pov: '1st person', tense: 'present' };
-
-        const prompt = await page.evaluate(({ b, s, o }) => {
-            return window.Generation.buildPrompt(b, s, o);
-        }, { b: beat, s: sceneContext, o: options });
-
-        console.log('Generated prompt preview (first 200 chars):', prompt.slice(0, 200).replace(/\n/g, '\\n'));
-
-        const checks = [
-            { ok: prompt.includes('Alice'), msg: 'POV character not found' },
-            { ok: prompt.includes('present tense'), msg: 'tense text not found' },
-            { ok: prompt.includes('1st person'), msg: 'POV text not found' },
-            { ok: prompt.includes('BEAT TO EXPAND') || prompt.includes('BEAT TO EXPAND:'), msg: 'beat marker missing' },
-            { ok: prompt.includes('She grabs her coat'), msg: 'beat content not included' }
-        ];
-
-        const failed = checks.filter(c => !c.ok);
-        if (failed.length > 0) {
-            console.error('Unit test failed:');
-            for (const f of failed) console.error(' -', f.msg);
-            await browser.close();
-            process.exit(2);
+function checkBeat(input, expected, options = {}) {
+    for (const preview of [false, true]) {
+        const prompt = buildPrompt(input, '', { ...options, preview });
+        const user = prompt.messages.find(m => m.role === 'user').content;
+        const block = '\n\nBEAT TO EXPAND:\n' + expected + '\n\nWrite the next 2-3 paragraphs:';
+        assert.ok(user.endsWith(block), 'Incorrect beat: ' + input);
+        assert.ok(prompt.asString().includes(block));
+        for (const entry of options.compendiumEntries || []) {
+            assert.ok(user.includes('-- ' + entry.title + ' --\n' + entry.body + '\n'));
         }
-
-        console.log('Generation.buildPrompt unit test passed.');
-        await browser.close();
-        process.exit(0);
-    } catch (err) {
-        console.error('Unit test failed:', err.message || err);
-        await browser.close();
-        process.exit(1);
+        for (const scene of options.sceneSummaries || []) {
+            assert.ok(user.includes('-- ' + scene.title + ' --\n' + scene.summary + '\n'));
+        }
     }
-})();
+}
+
+async function run() {
+    const baseline = buildPrompt('She grabs her coat.', 'Alice sat by the window.', {
+        povCharacter: 'Alice', pov: '1st person', tense: 'present'
+    });
+    for (const value of ['Alice', '1st person', 'present tense']) {
+        assert.ok(baseline.messages[0].content.includes(value));
+    }
+    assert.ok(baseline.messages[1].content.includes('Alice sat by the window.'));
+    for (const [input, expected] of [
+        ['Let @[Foo] attack @[Bar]', 'Let Foo attack Bar'],
+        ['Recall #[The First Battle].', 'Recall The First Battle.'],
+        ['@[Alice] remembers #[The First Battle].', 'Alice remembers The First Battle.'],
+        ["@[Alice]'s hand touches @[Bob]'s shoulder.", "Alice's hand touches Bob's shoulder."],
+        ['@[Alice] calls @[Alice].', 'Alice calls Alice.'],
+        ['@[山田 花子] remembers #[夜の街].', '山田 花子 remembers 夜の街.'],
+        ['  @[Foo]\n attacks   @[Bar].  ', 'Foo attacks Bar.'],
+        ['Write to foo@example.com about #42.', 'Write to foo@example.com about #42.'],
+        ['Keep [ordinary brackets] intact.', 'Keep [ordinary brackets] intact.'],
+        ['An incomplete @[mention', 'An incomplete @[mention'],
+        ['Meet @[] and #[].', 'Meet @[] and #[].'],
+        ['She grabs her coat.', 'She grabs her coat.']
+    ]) checkBeat(input, expected);
+
+    const foo = { id: 'foo', title: 'Foo', body: 'Foo is a knight.' };
+    const bar = { id: 'bar', title: 'Bar', body: 'Bar is a mage.' };
+    const scene = { id: 'battle', title: 'The First Battle', summary: 'They fought before.' };
+    const entries = { foo, bar };
+    sandbox.db = {
+        compendium: {
+            get: async id => entries[id],
+            where: () => ({ equals: () => ({ filter: () => ({ toArray: async () => [] }) }) })
+        },
+        scenes: { get: async id => id === scene.id ? scene : undefined }
+    };
+    const app = {
+        currentProject: { id: 'test-project' },
+        beatCompendiumMap: { Foo: 'foo', Bar: 'bar' },
+        beatSceneMap: { 'The First Battle': 'battle' }
+    };
+    const rawBeat = 'Let @[Foo] attack @[Bar] again, as in #[The First Battle]. @[Foo] wins.';
+    const resolver = sandbox.window.ContextPanel;
+    const compendiumEntries = await resolver.resolveCompendiumEntriesFromBeat(app, rawBeat);
+    const sceneSummaries = await resolver.resolveSceneSummariesFromBeat(app, rawBeat);
+    assert.equal(compendiumEntries.length, 2);
+    assert.equal(compendiumEntries[0].id, 'foo');
+    assert.equal(compendiumEntries[1].id, 'bar');
+    assert.equal(sceneSummaries.length, 1);
+    assert.equal(sceneSummaries[0].title, scene.title);
+    assert.equal(sceneSummaries[0].summary, scene.summary);
+    checkBeat(rawBeat, 'Let Foo attack Bar again, as in The First Battle. Foo wins.', {
+        compendiumEntries, sceneSummaries
+    });
+    assert.equal((await resolver.resolveCompendiumEntriesFromBeat(app, rawBeat)).length, 2);
+    console.log('Generation.buildPrompt regression tests passed.');
+}
+
+run().catch(error => {
+    console.error(error);
+    process.exitCode = 1;
+});

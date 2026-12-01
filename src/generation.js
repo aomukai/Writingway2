@@ -80,12 +80,12 @@
             userContent += sceneSummariesText;
         }
 
-        // Strip mention tags from beat since they're already resolved and included above
+        // Strip mention markup while preserving titles in beat instructions
         let cleanedBeat = beat;
-        // Remove @[Title] compendium mentions
-        cleanedBeat = cleanedBeat.replace(/@\[([^\]]+)\]/g, '');
-        // Remove #[Title] scene mentions
-        cleanedBeat = cleanedBeat.replace(/#\[([^\]]+)\]/g, '');
+        // Preserve @[Title] compendium titles
+        cleanedBeat = cleanedBeat.replace(/@\[([^\]]+)\]/g, '$1');
+        // Preserve #[Title] scene titles
+        cleanedBeat = cleanedBeat.replace(/#\[([^\]]+)\]/g, '$1');
         // Clean up extra whitespace
         cleanedBeat = cleanedBeat.replace(/\s+/g, ' ').trim();
 
