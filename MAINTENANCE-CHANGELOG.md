@@ -28,7 +28,7 @@
 
 ## Verification and compatibility
 
-- The regression suite exercises Chromium against the app server, along with provider-response fixtures and temporary-directory server tests. CI runs on Ubuntu and Windows.
+- The regression suite exercises Chromium against the app server, along with provider-response fixtures and temporary-directory server tests. CI runs on Ubuntu 24.04 and Windows. The Ubuntu runner matches the pinned Playwright version.
 - Author edits to a generated passage are treated as authoritative. Retry and Discard require a matching generated range because a changed passage cannot be identified safely by its previous character offsets.
 - The embedded Workshop mention dropdown remains a separate item in issue #24. This pass covers prompt reference resolution and prose/rewrite reasoning. Provider tests use fixtures for the response formats and require no credentials.
 - The previous Windows launcher excluded itself from file replacement. Windows users should install this update with the new `start.bat` once to get rollback on future updates. Use the same browser profile and `http://localhost:8000` address, and move existing `projects/`, `project-backups/`, `models/`, and `llama/` folders if installing into a new directory.

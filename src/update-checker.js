@@ -5,7 +5,7 @@
     const UpdateChecker = {
         // Build timestamp - update this when you push a new version
         // This represents when this version was created
-        buildDate: new Date('2026-12-01T21:49:06Z').getTime(), // Update before each push
+        buildDate: new Date('2026-12-02T05:45:10Z').getTime(), // Update before each push
 
         // GitHub repository info
         repoOwner: 'aomukai',

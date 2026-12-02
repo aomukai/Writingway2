@@ -8,6 +8,10 @@ async function withApp(test) {
         const page = await browser.newPage();
         page.setDefaultTimeout(10000);
         const errors = [];
+        const failedRequests = [];
+        page.on('requestfailed', request => {
+            failedRequests.push(`${request.url()} (${request.failure()?.errorText})`);
+        });
         page.on('pageerror', error => { errors.push(error.stack || error.message); });
         page.on('dialog', async dialog => { await dialog.accept(); });
         await page.route('https://api.github.com/**', route => route.fulfill({
@@ -15,7 +19,13 @@ async function withApp(test) {
             json: { sha: '0'.repeat(40), commit: { committer: { date: '2000-01-01T00:00:00Z' } } }
         }));
         await page.goto(process.env.APP_URL || pathToFileURL(resolve('main.html')).href);
-        await page.waitForFunction(() => window.__test?.getApp()?.appReady);
+        try {
+            await page.waitForFunction(() => window.__test?.getApp()?.appReady, null, { timeout: 30000 });
+        } catch (error) {
+            const startupStatus = await page.locator('#loadingStatus').textContent({ timeout: 2000 }).catch(() => 'unknown');
+            const details = [...errors, ...failedRequests].join('\n');
+            throw new Error(`App startup did not finish (${startupStatus})\n${details}`, { cause: error });
+        }
         await page.locator('#loadingScreen').waitFor({ state: 'hidden' });
         await test(page);
         if (errors.length) throw new Error(errors.join('\n'));
