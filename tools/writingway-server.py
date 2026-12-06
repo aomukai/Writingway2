@@ -29,7 +29,7 @@ from writingway_update import clear_update, safe_child, stage_update, update_sta
 
 
 HOST = "127.0.0.1"
-PORT = 8000
+PORT = int(os.environ.get("WRITINGWAY_PORT", "8000"))
 ROOT = Path(__file__).resolve().parent.parent
 PROJECTS_DIR = ROOT / "projects"
 MODELS_DIR = ROOT / "models"
@@ -330,6 +330,23 @@ INSTALL_LOCK = threading.Lock()
 MAX_JSON = 128 * 1024 * 1024
 
 
+def configured_ports() -> dict:
+    """The three service ports, read from the launcher's environment (defaults match
+    the historic hard-coded values so an unconfigured install is unchanged)."""
+
+    def _port(name: str, default: int) -> int:
+        try:
+            value = int(os.environ.get(name, str(default)))
+        except (TypeError, ValueError):
+            return default
+        return value if 0 < value < 65536 else default
+
+    return {
+        "port": _port("WRITINGWAY_PORT", PORT),
+        "aiPort": _port("WRITINGWAY_AI_PORT", 8080),
+    }
+
+
 class WritingwayHandler(SimpleHTTPRequestHandler):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, directory=str(ROOT), **kwargs)
@@ -392,6 +409,21 @@ class WritingwayHandler(SimpleHTTPRequestHandler):
         if not self.authorize():
             return
         parsed = urlparse(self.path)
+
+        if parsed.path == "/writingway-config.js":
+            # Served synchronously so the front-end reads real ports before any
+            # script runs (a runtime fetch would race and silently fall back).
+            body = ("window.WritingwayConfig = "
+                    + json.dumps(configured_ports(), separators=(",", ":")) + ";\n").encode("utf-8")
+            self.send_response(HTTPStatus.OK)
+            self.send_header("Content-Type", "application/javascript; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
+        if parsed.path == "/writingway.json":
+            self.respond_json(HTTPStatus.OK, configured_ports())
+            return
 
         if parsed.path == "/api/health":
             self.respond_json(
