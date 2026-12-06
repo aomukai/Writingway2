@@ -29,6 +29,19 @@ if errorlevel 1 goto update_done
 :update_done
 set "SKIP_MODEL=0"
 
+:: Load custom ports from .env if present (KEY=VALUE lines; # comments ignored)
+set "APP_PORT=8000"
+set "AI_PORT=8080"
+if exist ".env" (
+    for /f "usebackq eol=# tokens=1,* delims==" %%A in (".env") do (
+        if not "%%~A"=="" set "%%A=%%B"
+    )
+    echo [*] Loaded .env
+    echo.
+)
+if defined WRITINGWAY_PORT set "APP_PORT=!WRITINGWAY_PORT!"
+if defined WRITINGWAY_AI_PORT set "AI_PORT=!WRITINGWAY_AI_PORT!"
+
 REM ========================================
 REM  SECTION 2: Check llama.cpp server
 REM ========================================
@@ -110,9 +123,9 @@ echo.
 
 REM Start llama.cpp server in background (keep window open with /k)
 REM Using -c 0 to automatically use the model's maximum context size
-start "Writingway AI Server" cmd /k "llama\llama-server.exe -m "!MODEL_PATH!" -c 0 -ngl 999 --port 8080 --host 127.0.0.1"
+start "Writingway AI Server" cmd /k "llama\llama-server.exe -m "!MODEL_PATH!" -c 0 -ngl 999 --port !AI_PORT! --host 127.0.0.1"
 
-echo [*] AI server starting on port 8080...
+echo [*] AI server starting on port !AI_PORT!...
 echo [*] Waiting for AI server to initialize...
 
 REM Wait for llama server to be ready (check every second, max 30 seconds)
@@ -122,7 +135,7 @@ timeout /t 1 /nobreak >nul
 set /a counter+=1
 
 REM Try to connect to the server
-curl -s http://localhost:8080/health >nul 2>&1
+curl -s http://localhost:!AI_PORT!/health >nul 2>&1
 if %errorlevel% equ 0 (
     echo [OK] AI server is ready!
     goto start_web
@@ -145,7 +158,7 @@ echo ================================
 echo.
 
 REM Start Python HTTP server and open browser
-echo [*] Starting app server on port 8000...
+echo [*] Starting app server on port !APP_PORT!...
 echo [*] Opening Writingway in 3 seconds...
 echo.
 echo ================================
@@ -158,8 +171,8 @@ echo  * The page will show a loading screen while AI initializes
 echo  * First startup may take 2-3 minutes for AI to load
 echo  * Keep this window open while using Writingway
 echo.
-echo Web UI: http://localhost:8000/main.html
-echo AI API: http://localhost:8080
+echo Web UI: http://localhost:!APP_PORT!/main.html
+echo AI API: http://localhost:!AI_PORT!
 echo.
 
 REM Wait 3 seconds before opening browser (gives servers time to stabilize)
@@ -173,7 +186,7 @@ echo ================================
 echo.
 
 REM Open browser
-start "" http://localhost:8000/main.html
+start "" http://localhost:!APP_PORT!/main.html
 
 REM Start Writingway app server (blocks here)
 python tools\writingway-server.py

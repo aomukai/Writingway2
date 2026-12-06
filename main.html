@@ -8,6 +8,10 @@
     <!-- Note: This file should be named main.html and opened via start.bat -->
     <script src="src/vendor/dexie.min.js"></script>
     <script src="src/vendor/jszip.min.js"></script>
+    <!-- Service ports from the launcher (custom via .env). The inline default keeps
+         file:// opens working; the served script overrides it with the real ports. -->
+    <script>window.WritingwayConfig = window.WritingwayConfig || { port: 8000, aiPort: 8080 };</script>
+    <script src="writingway-config.js"></script>
     <!-- Phase 1 Refactoring: Database and test helpers extracted -->
     <script defer src="src/db.js"></script>
     <script defer src="src/test-helpers.js"></script>

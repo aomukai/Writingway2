@@ -30,3 +30,6 @@ projects/
 project-backups/
 REFACTORING.md
 *.log
+
+# Local user config (custom ports, secrets)
+.env

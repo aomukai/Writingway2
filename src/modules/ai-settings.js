@@ -131,7 +131,7 @@
                     alert('ℹ️ Local GGUF Model Info:\n\n' +
                         'Detected model files:\n- ' + modelList + '\n\n' +
                         'The llama.cpp backend loads the first GGUF file it finds when Writingway starts.\n\n' +
-                        'Connection URL: http://localhost:8080');
+                        'Connection URL: http://localhost:' + ((window.WritingwayConfig && window.WritingwayConfig.aiPort) || 8080));
                     return;
                 }
 
@@ -155,7 +155,7 @@
                     provider: app.aiProvider,
                     apiKey: app.rememberAIKey ? app.aiApiKey : undefined,
                     model: app.aiModel,
-                    endpoint: app.aiEndpoint || (app.aiMode === 'local' ? 'http://localhost:8080' : ''),
+                    endpoint: app.aiEndpoint || (app.aiMode === 'local' ? ('http://localhost:' + ((window.WritingwayConfig && window.WritingwayConfig.aiPort) || 8080)) : ''),
                     temperature: app.temperature,
                     maxTokens: app.maxTokens,
                     useProviderDefaults: app.useProviderDefaults || false,
@@ -187,7 +187,7 @@
 
                 if (app.aiMode === 'local') {
                     // Test local server with retry logic for model loading
-                    const endpoint = app.aiEndpoint || 'http://localhost:8080';
+                    const endpoint = app.aiEndpoint || ('http://localhost:' + ((window.WritingwayConfig && window.WritingwayConfig.aiPort) || 8080));
                     const maxRetries = 60; // Try for up to ~3 minutes (60 * 3s) - large models can take time
                     const retryDelay = 3000; // 3 seconds between retries
                     let attempt = 0;
